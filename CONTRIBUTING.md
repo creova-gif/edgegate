@@ -133,3 +133,7 @@ cargo run -- audit --url https://127.0.0.1:8443 --ca-cert certs/ca.pem
 - Follow the [Pull Request Template](.github/PULL_REQUEST_TEMPLATE.md).
 - Ensure all CI gates pass, code quality requirements are met, and an ADR is included for architectural changes.
 - Write clear conventional commit messages (e.g., `feat(signing): implement outbound HMAC-SHA256 request signing INV-23`).
+
+## Code of Conduct
+
+This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md).
