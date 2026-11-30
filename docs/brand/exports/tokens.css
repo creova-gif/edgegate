@@ -1,0 +1,15 @@
+:root {
+  --eg-paper: #FFFFFF; --eg-surface: #F4F5F7; --eg-ink: #101418;
+  --eg-signal: #F5B800; --eg-signal-deep: #8A6400;
+  --eg-night: #0B0E12; --eg-night-panel: #141920; --eg-night-ink: #EDEFF2;
+  --eg-pass: #0E7A4F; --eg-pass-dark: #35C07F;
+  --eg-deny: #C63325; --eg-deny-dark: #F26B5C;
+  --eg-upstream: #2557D6; --eg-upstream-dark: #7A97F5;
+  --eg-muted: #626C79; --eg-muted-dark: #98A2B3;
+  --eg-font-display: "Space Grotesk", sans-serif;
+  --eg-font-body: "Inter", sans-serif;
+  --eg-font-mono: "JetBrains Mono", monospace;
+  --eg-space-1: 4px; --eg-space-2: 8px; --eg-space-3: 12px; --eg-space-4: 16px;
+  --eg-space-5: 24px; --eg-space-6: 32px; --eg-space-7: 48px; --eg-space-8: 64px;
+  --eg-radius-sm: 3px; --eg-radius-md: 6px; --eg-radius-lg: 10px;
+}
