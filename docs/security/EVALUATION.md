@@ -42,13 +42,39 @@ curve-fit to the code.
 Per corpus: confusion matrix → precision, recall, F1, false-positive rate
 (FPR). `fn == 0` is asserted in
 `tests/milestone16_evaluation_framework.rs` — a missed labeled attack is a
-release blocker. FP/FNR are **reported, not gated** until published
-baselines exist.
+release blocker.
+
+## Regression gate (Milestone 21)
+
+`evals/baseline.json` records the accepted confusion matrix per dataset.
+`tests/milestone21_eval_gating.rs` (runs in CI via `cargo test
+--all-targets`) fails when:
+
+- `fn` or `fp` counts **increase** vs. baseline (non-increasing `fn`/`fp`
+  implies non-decreasing precision/recall and non-increasing FPR, since
+  positive/negative totals are fixed by the corpus);
+- corpus `rows` differ from baseline — corpus changes require a deliberate
+  baseline bump;
+- the dataset set drifts (added/renamed/removed JSONL without a baseline
+  update);
+- any JSONL row violates its schema (`input`/`body`/`expect` contract).
+
+Improvements are allowed without a bump (lower FP/FN pass the gate), but
+any intentional detector or corpus change should regenerate the baseline —
+the diff is the review artifact:
+
+```sh
+EDGEGATE_UPDATE_EVAL_BASELINE=1 cargo test --test milestone21_eval_gating
+```
+
+The shared harness lives in `tests/common/mod.rs`; both the reporting and
+gating tests consume `run_all_evals()` so metrics cannot diverge.
 
 Run:
 
 ```sh
 cargo test --test milestone16_evaluation_framework -- --nocapture
+cargo test --test milestone21_eval_gating -- --nocapture
 ```
 
 ## Baseline (Apple M-series dev machine, 2026-11)
@@ -83,5 +109,6 @@ cargo test --test milestone16_evaluation_framework -- --nocapture
   accuracy claim.
 - No labeled dataset exists yet for policy-rule evaluation, rate limiting,
   or the taxonomy classifier (`INV-32`); those remain unmeasured.
-- FP-rate gating is deliberately absent until baselines are reviewed;
-  the framework's current guarantee is `FN = 0` on labeled attacks.
+- The gate enforces non-regression vs. `evals/baseline.json` on the current
+  corpora; it does not yet gate on absolute thresholds (e.g. "FPR must be
+  < 5%") — that requires a reviewed baseline decision, tracked here.

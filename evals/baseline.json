@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "description": "Accepted security-eval baseline. Regenerate with EDGEGATE_UPDATE_EVAL_BASELINE=1 cargo test --test milestone21_eval_gating. Any detector or corpus change requires a reviewed baseline bump — see docs/security/EVALUATION.md.",
+  "datasets": {
+    "path_validation": { "rows": 44, "tp": 26, "fp": 0, "tn": 18, "fn": 0 },
+    "dlp_payloads": { "rows": 25, "tp": 10, "fp": 3, "tn": 12, "fn": 0 },
+    "jsonrpc_methods": { "rows": 23, "tp": 18, "fp": 0, "tn": 5, "fn": 0 }
+  }
+}

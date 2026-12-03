@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - New `[telemetry.webhook]` config POSTs severity-gated (`min_severity`, default `warn`) event batches to an operator URL with optional headers and optional HMAC-SHA256 signing via `secret_env` (`X-EdgeGate-Signature`/`X-EdgeGate-Timestamp`); lossy buffering is observable via `edgegate_telemetry_webhook_{dropped,failures}_total`.
 - **Security Evaluation Framework v0 (Milestone 16):**
   - Labeled JSONL corpora under `evals/datasets/` measure false-positive/false-negative rates for the path validator (`INV-01`), egress DLP guard, and JSON-RPC method allowlist (`INV-22`) via shared pure predicates in `src/guards.rs`.
+- **Evaluation Regression Gate (Milestone 21):**
+  - `evals/baseline.json` records accepted confusion matrices; `tests/milestone21_eval_gating.rs` fails CI on any FN/FP increase, corpus row-count change, dataset drift, or schema violation. Baseline regeneration is explicit (`EDGEGATE_UPDATE_EVAL_BASELINE=1`) so detector/corpus changes require a reviewed diff. Shared harness extracted to `tests/common/mod.rs`.
   - `tests/milestone16_evaluation_framework.rs` computes confusion matrices (precision/recall/F1/FPR), asserts zero false negatives on labeled attacks, and prints metrics; methodology + baseline in `docs/security/EVALUATION.md`. First run caught and fixed a real gap: `=`-only DLP patterns missed JSON-shaped secrets.
 - **Verified Policy Packs (`INV-33`):**
   - New `[[policy_packs]]` config merges reusable `[[policies]]` bundles from external TOML files, pinned by mandatory SHA-256 and restricted to a strict policies-only schema; any hash mismatch, missing file, duplicate name, or invalid rule fails the whole config closed.
