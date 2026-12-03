@@ -86,6 +86,35 @@ struct PolicyExplainResponse<'a> {
     risk_reason: &'static str,
 }
 
+/// Policy dry-run request body (`INV-34`): a candidate TOML configuration to
+/// compile and diff against the live policy set — nothing is applied.
+#[derive(Debug, Deserialize)]
+struct PolicyDryRunRequest {
+    /// Raw TOML configuration text (same schema as `edgegate.toml`).
+    config: String,
+}
+
+/// Result of a policy dry-run (`INV-34`). `valid=false` carries the compile
+/// error; `valid=true` carries the semantic policy diff vs. the live config.
+#[derive(serde::Serialize)]
+struct PolicyDryRunResponse {
+    valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules_unchanged: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    added: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_packs: Option<Vec<crate::config::CompiledPolicyPack>>,
+}
+
 /// RAII handle returned by `EdgeGateProxy::register_boxlet_sandbox`.
 /// Automatically stops the sandbox UDS listener and removes the socket file when dropped.
 pub struct BoxletSandboxGuard {
@@ -681,6 +710,7 @@ impl EdgeGateProxy {
             || path == "/_edgegate/admin/reload"
             || path == "/_edgegate/admin/secrets/rotate"
             || path == "/_edgegate/admin/policy/explain"
+            || path == "/_edgegate/admin/policy/dry_run"
         {
             if let Err(err) = verify_admin_token(&snap, req.headers()) {
                 return json_error_response(err.status_code(), &err.public_message());
@@ -921,6 +951,82 @@ impl EdgeGateProxy {
                 resp.headers_mut()
                     .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
                 return resp;
+            }
+            if path == "/_edgegate/admin/policy/dry_run" && req.method() == Method::POST {
+                // INV-34: compile a candidate config and diff its policy rules
+                // against the live set. Read-only — nothing is applied, no
+                // secrets are resolved into workloads, no upstream is touched.
+                // `[[policy_packs]]` paths resolve against the process CWD
+                // (same as `reload_from_toml_str`).
+                let max_body = snap.config.max_request_body_bytes;
+                let Ok(collected) = Limited::new(req.into_body(), max_body).collect().await else {
+                    return json_error_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "admin request body exceeds limit",
+                    );
+                };
+                let body_bytes = collected.to_bytes();
+                let Ok(dry_req) = serde_json::from_slice::<PolicyDryRunRequest>(&body_bytes) else {
+                    return json_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid policy dry-run payload",
+                    );
+                };
+                if dry_req.config.trim().is_empty() {
+                    return json_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "config must be non-empty TOML",
+                    );
+                }
+                const DIFF_LIST_CAP: usize = 200;
+                let respond = |resp_payload: PolicyDryRunResponse| {
+                    let Ok(body) = serde_json::to_string(&resp_payload) else {
+                        return json_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "failed to serialize dry-run response",
+                        );
+                    };
+                    let mut resp = Response::new(
+                        Full::new(Bytes::from(body))
+                            .map_err(|never| match never {})
+                            .boxed(),
+                    );
+                    *resp.status_mut() = StatusCode::OK;
+                    resp.headers_mut()
+                        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                    resp
+                };
+                match CompiledConfig::from_toml_str_with_base(&dry_req.config, Path::new("")) {
+                    Err(err) => {
+                        return respond(PolicyDryRunResponse {
+                            valid: false,
+                            error: Some(err.to_string()),
+                            rules_total: None,
+                            rules_unchanged: None,
+                            added: None,
+                            removed: None,
+                            diff_truncated: None,
+                            policy_packs: None,
+                        });
+                    }
+                    Ok(candidate) => {
+                        let (added, removed) =
+                            diff_policy_rules(&snap.config.policies, &candidate.policies);
+                        let truncated =
+                            added.len() > DIFF_LIST_CAP || removed.len() > DIFF_LIST_CAP;
+                        let unchanged = candidate.policies.len().saturating_sub(added.len());
+                        return respond(PolicyDryRunResponse {
+                            valid: true,
+                            error: None,
+                            rules_total: Some(candidate.policies.len()),
+                            rules_unchanged: Some(unchanged),
+                            added: Some(added.into_iter().take(DIFF_LIST_CAP).collect()),
+                            removed: Some(removed.into_iter().take(DIFF_LIST_CAP).collect()),
+                            diff_truncated: Some(truncated),
+                            policy_packs: Some(candidate.policy_packs.clone()),
+                        });
+                    }
+                }
             }
             return json_error_response(StatusCode::BAD_REQUEST, "unsupported admin method");
         }

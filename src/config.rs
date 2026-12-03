@@ -386,7 +386,7 @@ struct PolicyPackFile {
 }
 
 /// Verified pack manifest retained on the compiled config for provenance.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct CompiledPolicyPack {
     pub name: String,
     pub sha256: String,

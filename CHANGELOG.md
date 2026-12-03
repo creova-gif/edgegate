@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - New `[[policy_packs]]` config merges reusable `[[policies]]` bundles from external TOML files, pinned by mandatory SHA-256 and restricted to a strict policies-only schema; any hash mismatch, missing file, duplicate name, or invalid rule fails the whole config closed.
   - Pack paths resolve relative to the config file's directory; compiled rules carry `source_pack` provenance visible in policy-explain traces, and pack manifests are retained on `CompiledConfig.policy_packs`.
   - `PolicyRuleConfig` now uses `deny_unknown_fields` everywhere — a typo'd predicate (e.g. `raete_limit_rps`) fails compilation instead of silently weakening a policy.
+- **Policy Dry-Run & Diff Preview (`INV-34`):**
+  - New admin endpoint `POST /_edgegate/admin/policy/dry_run` compiles a candidate TOML config in-memory and returns validity + compile errors, or the semantic policy diff vs. live (`added`/`removed` canonical fingerprints, unchanged count, pack manifests) — read-only, nothing applied, capped at 200 diff entries with a truncation flag.
 
 ---
 
