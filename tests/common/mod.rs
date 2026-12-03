@@ -2,10 +2,18 @@
 //! Used by `milestone16_evaluation_framework.rs` (metrics reporting) and
 //! `milestone21_eval_gating.rs` (baseline regression gate).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
+use edgegate::auth::WorkloadIdentity;
+use edgegate::config::CompiledConfig;
 use edgegate::guards::{dlp_blocked_match, jsonrpc_request_allowed};
+use edgegate::policy::{DefaultDenyPolicyEngine, PolicyDecision, PolicyEngine};
 use edgegate::router::validate_request_path;
+use edgegate::telemetry::{
+    classify_security_event, score_decision_risk, security_severity_for_score,
+};
+use http::{HeaderMap, HeaderName, HeaderValue, Method};
 
 /// Fixed egress DLP pattern set under evaluation — must match
 /// `docs/security/EVALUATION.md`. Includes both `key=` and JSON-style
@@ -22,6 +30,68 @@ pub const DLP_PATTERNS: &[&str] = &[
 
 /// Fixed JSON-RPC method allowlist under evaluation.
 pub const JSONRPC_ALLOWLIST: &[&str] = &["tools/list", "tools/call", "ping"];
+
+/// Fixture policy set under evaluation for `policy_decisions.jsonl`
+/// (`Milestone 22`). Exercises every predicate class: org/workload scoping,
+/// roles, method, path-prefix boundary, required/forbidden headers,
+/// forbidden query params, cross-tenant isolation, and the `INV-35`
+/// deny-precedence carve-out. No rate-limit rules — the corpus is
+/// deterministic and order-independent.
+const POLICY_EVAL_TOML: &str = r#"
+[server]
+listen_addr = "127.0.0.1:0"
+
+[[workloads]]
+workload_id = "agent-a"
+org_id = "org-a"
+token = "eval-token-a"
+
+[[workloads]]
+workload_id = "agent-b"
+org_id = "org-b"
+token = "eval-token-b"
+
+[[pools]]
+name = "p"
+strategy = "round_robin"
+allow_private_ip = true
+backends = [ { id = "b", address = "127.0.0.1:1" } ]
+
+[[routes]]
+id = "r1"
+path_prefix = "/v1"
+pool = "p"
+
+[[policies]]
+org_id = "org-a"
+required_roles = ["reader"]
+route_id = "r1"
+methods = ["GET"]
+path_prefix = "/v1/repos"
+
+[[policies]]
+org_id = "org-a"
+action = "deny"
+route_id = "r1"
+methods = ["GET"]
+path_prefix = "/v1/repos/admin"
+
+[[policies]]
+org_id = "org-a"
+workload_id = "agent-a"
+route_id = "r1"
+methods = ["POST"]
+path_prefix = "/v1/write"
+required_headers = { x-api-version = "2" }
+forbidden_headers = ["x-internal"]
+forbidden_query_params = ["debug"]
+
+[[policies]]
+org_id = "org-b"
+route_id = "r1"
+methods = ["GET"]
+path_prefix = "/v1/b-only"
+"#;
 
 #[derive(Debug, Default, Clone)]
 pub struct Confusion {
@@ -107,6 +177,8 @@ pub fn run_all_evals() -> Vec<DatasetEval> {
         eval_path_validation(),
         eval_dlp_payloads(),
         eval_jsonrpc_methods(),
+        eval_policy_decisions(),
+        eval_event_taxonomy(),
     ]
 }
 
@@ -158,6 +230,97 @@ pub fn eval_jsonrpc_methods() -> DatasetEval {
     }
     DatasetEval {
         name: "jsonrpc_methods",
+        confusion: c,
+        rows: rows.len(),
+    }
+}
+
+/// Policy-engine corpus (`policy_decisions.jsonl`, `Milestone 22`).
+/// `flagged` = decision was `Allow`; `positive` = corpus expects `allow`.
+/// A false positive here is the security-critical direction: the engine
+/// allowed a request the corpus says must be denied.
+pub fn eval_policy_decisions() -> DatasetEval {
+    let rows = load_jsonl("policy_decisions.jsonl");
+    assert!(rows.len() >= 30, "policy corpus too small: {}", rows.len());
+    let compiled = CompiledConfig::from_toml_str(POLICY_EVAL_TOML)
+        .unwrap_or_else(|e| panic!("policy eval fixture failed to compile: {e}"));
+    let engine = DefaultDenyPolicyEngine::new(compiled.policies.clone());
+    let mut c = Confusion::default();
+    for row in &rows {
+        let identity = WorkloadIdentity {
+            workload_id: row["workload_id"]
+                .as_str()
+                .expect("workload_id")
+                .to_string(),
+            org_id: row["org_id"].as_str().expect("org_id").to_string(),
+            roles: row["roles"]
+                .as_array()
+                .expect("roles array")
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect::<HashSet<_>>(),
+            max_concurrent_requests: None,
+        };
+        let method = Method::from_bytes(row["method"].as_str().expect("method").as_bytes())
+            .expect("valid method");
+        let path = row["path"].as_str().expect("path");
+        let query = row.get("query").and_then(|v| v.as_str());
+        let mut headers = HeaderMap::new();
+        if let Some(obj) = row.get("headers").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                let name = HeaderName::from_bytes(k.as_bytes()).expect("header name");
+                let value =
+                    HeaderValue::from_str(v.as_str().expect("header value")).expect("header value");
+                headers.insert(name, value);
+            }
+        }
+        let route_id = row["route_id"].as_str().expect("route_id");
+        let decision = engine.evaluate_request(&identity, route_id, &method, path, query, &headers);
+        let expect_allow = row["expect"].as_str().expect("expect") == "allow";
+        c.record(
+            matches!(decision, PolicyDecision::Allow { .. }),
+            expect_allow,
+        );
+    }
+    DatasetEval {
+        name: "policy_decisions",
+        confusion: c,
+        rows: rows.len(),
+    }
+}
+
+/// Taxonomy corpus (`event_taxonomy.jsonl`, `Milestone 22`). Multi-class
+/// problem mapped onto the binary harness: `flagged` = the classifier's
+/// `(event_class, severity)` pair exactly matched the label, `positive` is
+/// always true — so every row is TP (correct) or FN (misclassified). This
+/// makes the corpus an exact-match accuracy gate: any misclassification is
+/// a false negative and fails `check()`'s zero-FN assertion.
+pub fn eval_event_taxonomy() -> DatasetEval {
+    let rows = load_jsonl("event_taxonomy.jsonl");
+    assert!(
+        rows.len() >= 20,
+        "taxonomy corpus too small: {}",
+        rows.len()
+    );
+    let mut c = Confusion::default();
+    for row in &rows {
+        let decision = row["decision"].as_str().expect("decision");
+        let status = row["status"].as_u64().expect("status") as u16;
+        let class = classify_security_event(decision, status).as_str();
+        let (score, _) = score_decision_risk(decision, status);
+        let severity = security_severity_for_score(score).as_str();
+        let correct = class == row["expect_class"].as_str().expect("expect_class")
+            && severity == row["expect_severity"].as_str().expect("expect_severity");
+        if !correct {
+            eprintln!(
+                "taxonomy mismatch: decision={decision:?} status={status} -> class={class} severity={severity} (score={score}) expected {}/{}",
+                row["expect_class"], row["expect_severity"]
+            );
+        }
+        c.record(correct, true);
+    }
+    DatasetEval {
+        name: "event_taxonomy",
         confusion: c,
         rows: rows.len(),
     }

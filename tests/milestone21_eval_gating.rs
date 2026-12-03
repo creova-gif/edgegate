@@ -170,39 +170,120 @@ fn baseline_recall(b: &BaselineRow) -> f64 {
 #[test]
 fn corpus_rows_satisfy_schema() {
     // Every row must carry the fields its dataset contract requires.
-    let cases: &[(&str, &[&str], &[&str])] = &[
-        (
-            "path_validation.jsonl",
-            &["input", "expect"],
-            &["reject", "accept"],
-        ),
-        (
-            "dlp_payloads.jsonl",
-            &["body", "expect"],
-            &["block", "pass"],
-        ),
-        (
-            "jsonrpc_methods.jsonl",
-            &["body", "expect"],
-            &["deny", "allow"],
-        ),
+    // `str_fields` must be present JSON strings (empty is a legitimate edge
+    // case); `any_fields` must be present with any JSON type (`roles` is an
+    // array, `status` a number, `headers` an object).
+    struct Case {
+        file: &'static str,
+        str_fields: &'static [&'static str],
+        any_fields: &'static [&'static str],
+        /// `(field, JSON-type predicate name)` — optional fields: absent is
+        /// fine, present must match the type.
+        optional_fields: &'static [(&'static str, &'static str)],
+        /// `(field, allowed values)` vocab checks, e.g. `expect` or the
+        /// taxonomy label fields.
+        vocabs: &'static [(&'static str, &'static [&'static str])],
+    }
+    let cases = &[
+        Case {
+            file: "path_validation.jsonl",
+            str_fields: &["input", "expect"],
+            any_fields: &[],
+            optional_fields: &[],
+            vocabs: &[("expect", &["reject", "accept"])],
+        },
+        Case {
+            file: "dlp_payloads.jsonl",
+            str_fields: &["body", "expect"],
+            any_fields: &[],
+            optional_fields: &[],
+            vocabs: &[("expect", &["block", "pass"])],
+        },
+        Case {
+            file: "jsonrpc_methods.jsonl",
+            str_fields: &["body", "expect"],
+            any_fields: &[],
+            optional_fields: &[],
+            vocabs: &[("expect", &["deny", "allow"])],
+        },
+        Case {
+            file: "policy_decisions.jsonl",
+            str_fields: &[
+                "org_id",
+                "workload_id",
+                "route_id",
+                "method",
+                "path",
+                "expect",
+            ],
+            any_fields: &["roles"],
+            optional_fields: &[("query", "string"), ("headers", "object")],
+            vocabs: &[("expect", &["allow", "deny"])],
+        },
+        Case {
+            file: "event_taxonomy.jsonl",
+            str_fields: &["decision", "expect_class", "expect_severity"],
+            any_fields: &["status"],
+            optional_fields: &[],
+            vocabs: &[
+                (
+                    "expect_class",
+                    &[
+                        "allowed",
+                        "auth_failure",
+                        "policy_denied",
+                        "payload_limit",
+                        "rate_limited",
+                        "upstream_error",
+                        "gateway_error",
+                        "blocked",
+                    ],
+                ),
+                ("expect_severity", &["info", "warn", "error"]),
+            ],
+        },
     ];
-    for (file, required, allowed_expect) in cases {
-        let rows = load_jsonl(file);
+    for case in cases {
+        let rows = load_jsonl(case.file);
         for (i, row) in rows.iter().enumerate() {
-            for field in *required {
-                // Fields must be present strings; empty values are legitimate
-                // edge cases (e.g. `{"input": "", "expect": "reject"}`).
+            for field in case.str_fields {
                 assert!(
                     row.get(*field).and_then(|v| v.as_str()).is_some(),
-                    "{file} row {i}: missing/non-string '{field}'"
+                    "{} row {i}: missing/non-string '{field}'",
+                    case.file
                 );
             }
-            let expect = row["expect"].as_str().unwrap_or_default();
-            assert!(
-                allowed_expect.contains(&expect),
-                "{file} row {i}: unexpected expect '{expect}'"
-            );
+            for field in case.any_fields {
+                let v = row
+                    .get(*field)
+                    .unwrap_or_else(|| panic!("{} row {i}: missing '{field}'", case.file));
+                let ok = match *field {
+                    "roles" => v.is_array(),
+                    "status" => v.is_u64(),
+                    _ => true,
+                };
+                assert!(ok, "{} row {i}: '{field}' has wrong JSON type", case.file);
+            }
+            for (field, kind) in case.optional_fields {
+                if let Some(v) = row.get(*field) {
+                    let ok = match *kind {
+                        "string" => v.is_string(),
+                        "object" => v.is_object(),
+                        "array" => v.is_array(),
+                        "number" => v.is_u64(),
+                        _ => true,
+                    };
+                    assert!(ok, "{} row {i}: '{field}' has wrong JSON type", case.file);
+                }
+            }
+            for (field, allowed) in case.vocabs {
+                let value = row[*field].as_str().unwrap_or_default();
+                assert!(
+                    allowed.contains(&value),
+                    "{} row {i}: unexpected {field} '{value}'",
+                    case.file
+                );
+            }
         }
     }
 }

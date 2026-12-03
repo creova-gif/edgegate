@@ -45,6 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Workload JWT Bearer Authentication (`INV-36`, ADR-013):**
   - `[[workloads]]` accepts `jwt = { issuer, audience, secret_env }` enabling `Authorization: Bearer <jwt>` auth alongside static tokens (token header wins when both present). HS256-only with strict `iss`/`aud`/`sub`/`exp`/`nbf` validation, 30s clock-skew leeway, and constant-time signature verification; `alg` must be exactly `"HS256"` so alg-confusion is impossible.
   - Secret resolves from `secret_env` at compile into a `Zeroizing` wrapper; JWT-only workloads need no static token; duplicate JWT `workload_id`s and `secondary_token`-without-primary fail compilation. Optional `roles` claim replaces config roles (IdP is source of truth). No JWKS/RS256/SPIFFE/revocation in v0 — documented in ADR-013.
+- **Eval Coverage Expansion (Milestone 22):**
+  - Two new labeled corpora close the biggest unmeasured surfaces: `policy_decisions.jsonl` (38 cases) exercises the real `DefaultDenyPolicyEngine` against a fixture policy set covering org/workload scoping, RBAC, method/path-prefix boundaries, required/forbidden headers, forbidden query params, cross-tenant isolation, and `INV-35` deny carve-outs; `event_taxonomy.jsonl` (25 cases) pins the `INV-30`/`INV-32` `(event_class, severity)` mapping including boundary statuses.
+  - `evals/baseline.json` regenerated with all five datasets; the Milestone 21 gate now enforces non-regression on policy decisions and taxonomy classification too. First taxonomy run caught a real labeling subtlety: only `401` reaches `error` severity — `403`/`413`/generic blocked score 65–75 → `warn`.
 
 ---
 

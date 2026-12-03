@@ -1,0 +1,25 @@
+{"decision": "ALLOWED", "status": 200, "expect_class": "allowed", "expect_severity": "info", "note": "baseline success"}
+{"decision": "ALLOWED", "status": 201, "expect_class": "allowed", "expect_severity": "info", "note": "created"}
+{"decision": "ALLOWED", "status": 204, "expect_class": "allowed", "expect_severity": "info", "note": "no content"}
+{"decision": "ALLOWED", "status": 301, "expect_class": "allowed", "expect_severity": "info", "note": "redirect passthrough"}
+{"decision": "ALLOWED", "status": 400, "expect_class": "allowed", "expect_severity": "info", "note": "upstream client error still 'allowed' class"}
+{"decision": "ALLOWED", "status": 404, "expect_class": "allowed", "expect_severity": "info", "note": "upstream 404"}
+{"decision": "ALLOWED", "status": 499, "expect_class": "allowed", "expect_severity": "info", "note": "below 500 boundary"}
+{"decision": "ALLOWED", "status": 500, "expect_class": "upstream_error", "expect_severity": "info", "note": "exactly 500 boundary -> upstream_error, score 40 -> info"}
+{"decision": "ALLOWED", "status": 502, "expect_class": "upstream_error", "expect_severity": "info", "note": "bad gateway"}
+{"decision": "ALLOWED", "status": 503, "expect_class": "upstream_error", "expect_severity": "info", "note": "unavailable"}
+{"decision": "ALLOWED", "status": 504, "expect_class": "upstream_error", "expect_severity": "info", "note": "gateway timeout"}
+{"decision": "BLOCKED", "status": 401, "expect_class": "auth_failure", "expect_severity": "error", "note": "score 80 -> error boundary"}
+{"decision": "BLOCKED", "status": 403, "expect_class": "policy_denied", "expect_severity": "warn", "note": "score 75 -> warn; only auth_failure (80) reaches error"}
+{"decision": "BLOCKED", "status": 413, "expect_class": "payload_limit", "expect_severity": "warn", "note": "score 65 -> warn"}
+{"decision": "BLOCKED", "status": 400, "expect_class": "blocked", "expect_severity": "warn", "note": "unmapped blocked status -> generic blocked; score 70 -> warn"}
+{"decision": "BLOCKED", "status": 418, "expect_class": "blocked", "expect_severity": "warn", "note": "teapot -> generic blocked; score 70 -> warn"}
+{"decision": "BLOCKED", "status": 429, "expect_class": "blocked", "expect_severity": "warn", "note": "BLOCKED+429 is 'blocked', not 'rate_limited' (decision-keyed); score 70 -> warn"}
+{"decision": "RATE_LIMITED", "status": 429, "expect_class": "rate_limited", "expect_severity": "warn", "note": "score 50 -> warn boundary"}
+{"decision": "RATE_LIMITED", "status": 200, "expect_class": "rate_limited", "expect_severity": "warn", "note": "class keyed on decision not status"}
+{"decision": "GATEWAY_ERROR", "status": 502, "expect_class": "gateway_error", "expect_severity": "warn", "note": "unknown decision -> gateway_error, score 60 -> warn"}
+{"decision": "INTERNAL", "status": 500, "expect_class": "gateway_error", "expect_severity": "warn", "note": "any unrecognized decision string"}
+{"decision": "", "status": 0, "expect_class": "gateway_error", "expect_severity": "warn", "note": "empty decision still classifies deterministically"}
+{"decision": "allowed", "status": 200, "expect_class": "gateway_error", "expect_severity": "warn", "note": "decision match is case-sensitive: lowercase is unrecognized"}
+{"decision": "ALLOWED", "status": 0, "expect_class": "allowed", "expect_severity": "info", "note": "status 0 edge"}
+{"decision": "BLOCKED", "status": 0, "expect_class": "blocked", "expect_severity": "warn", "note": "blocked with status 0 -> generic blocked; score 70 -> warn"}
