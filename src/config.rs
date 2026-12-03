@@ -428,6 +428,18 @@ pub struct PolicyRuleConfig {
     /// Optional token-bucket burst capacity (`Milestone 4`; defaults to `rate_limit_rps` when omitted).
     #[serde(default)]
     pub rate_limit_burst: Option<u32>,
+    /// Rule action (`INV-35`): `"allow"` (default) or `"deny"`. Deny rules are
+    /// evaluated before all allow rules regardless of position — a fully
+    /// matching deny rule denies the request, enabling carve-outs such as
+    /// "allow `/v1/*` except `/v1/admin/*`". Deny rules may not set
+    /// allow-side-effect fields (rate limits, body limits, DLP substrings,
+    /// JSON-RPC allowlists).
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Header names that must be absent for this rule to match (`INV-35`).
+    /// Names are normalized to lowercase at compile time.
+    #[serde(default)]
+    pub forbidden_headers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -641,6 +653,14 @@ pub struct CompiledCredentialBinding {
     pub block_secret_reflection: bool,
 }
 
+/// Policy rule action (`INV-35`). `Deny` rules are evaluated before all
+/// `Allow` rules (deny-precedence), so a broad allow cannot shadow a carve-out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyAction {
+    Allow,
+    Deny,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledPolicyRule {
     pub org_id: String,
@@ -656,6 +676,11 @@ pub struct CompiledPolicyRule {
     pub max_body_bytes: Option<usize>,
     pub rate_limit_rps: Option<u32>,
     pub rate_limit_burst: Option<u32>,
+    /// Rule action (`INV-35`); part of `fingerprint()`.
+    pub action: PolicyAction,
+    /// Header names (lowercase) that must be absent for this rule to match
+    /// (`INV-35`); part of `fingerprint()`.
+    pub forbidden_headers: HashSet<String>,
     /// Provenance (`INV-33`): `Some(pack_name)` when the rule came from a
     /// verified `[[policy_packs]]` bundle, `None` for inline `[[policies]]`.
     /// Deliberately excluded from `fingerprint()` — fingerprints cover
@@ -697,9 +722,12 @@ impl CompiledPolicyRule {
         blocked.sort_unstable();
         let mut jsonrpc: Vec<String> = self.allowed_jsonrpc_methods.clone().unwrap_or_default();
         jsonrpc.sort_unstable();
+        let mut forbidden_headers: Vec<&str> =
+            self.forbidden_headers.iter().map(String::as_str).collect();
+        forbidden_headers.sort_unstable();
 
         format!(
-            "org={}|wl={}|roles={:?}|route={}|methods={:?}|prefix={}|headers={:?}|forbidden_q={:?}|blocked_body={:?}|jsonrpc={:?}|max_body={:?}|rl_rps={:?}|rl_burst={:?}",
+            "org={}|wl={}|roles={:?}|route={}|methods={:?}|prefix={}|headers={:?}|forbidden_q={:?}|forbidden_h={:?}|blocked_body={:?}|jsonrpc={:?}|max_body={:?}|rl_rps={:?}|rl_burst={:?}|action={:?}",
             self.org_id,
             self.workload_id.as_deref().unwrap_or(""),
             roles,
@@ -708,11 +736,13 @@ impl CompiledPolicyRule {
             self.path_prefix,
             headers,
             forbidden,
+            forbidden_headers,
             blocked,
             jsonrpc,
             self.max_body_bytes,
             self.rate_limit_rps,
             self.rate_limit_burst,
+            self.action,
         )
     }
 }
@@ -1573,6 +1603,45 @@ impl CompiledConfig {
                     pol.route_id
                 )));
             }
+            let action = match pol.action.as_deref().map(str::trim) {
+                None | Some("") | Some("allow") => PolicyAction::Allow,
+                Some("deny") => PolicyAction::Deny,
+                Some(other) => {
+                    return Err(EdgeGateError::Config(format!(
+                        "policy for route '{}' has invalid action '{other}' (expected \"allow\" or \"deny\")",
+                        pol.route_id
+                    )));
+                }
+            };
+            if action == PolicyAction::Deny
+                && (pol.rate_limit_rps.is_some()
+                    || pol.rate_limit_burst.is_some()
+                    || pol.max_body_bytes.is_some()
+                    || !pol.blocked_body_substrings.is_empty()
+                    || pol.allowed_jsonrpc_methods.is_some())
+            {
+                return Err(EdgeGateError::Config(format!(
+                    "policy for route '{}' is a deny rule and cannot set allow-side-effect fields (rate_limit_*, max_body_bytes, blocked_body_substrings, allowed_jsonrpc_methods)",
+                    pol.route_id
+                )));
+            }
+            let mut forbidden_headers = HashSet::with_capacity(pol.forbidden_headers.len());
+            for name in pol.forbidden_headers {
+                let lower_name = name.trim().to_ascii_lowercase();
+                if lower_name.is_empty() {
+                    return Err(EdgeGateError::Config(format!(
+                        "policy for route '{}' has empty forbidden_headers entry",
+                        pol.route_id
+                    )));
+                }
+                HeaderName::from_bytes(lower_name.as_bytes()).map_err(|e| {
+                    EdgeGateError::Config(format!(
+                        "policy for route '{}' invalid forbidden_headers entry '{name}': {e}",
+                        pol.route_id
+                    ))
+                })?;
+                forbidden_headers.insert(lower_name);
+            }
             let mut forbidden_query_params = Vec::with_capacity(pol.forbidden_query_params.len());
             for param in pol.forbidden_query_params {
                 let lower_param = param.trim().to_ascii_lowercase();
@@ -1650,6 +1719,8 @@ impl CompiledConfig {
                 max_body_bytes: pol.max_body_bytes,
                 rate_limit_rps: pol.rate_limit_rps,
                 rate_limit_burst: pol.rate_limit_burst,
+                action,
+                forbidden_headers,
                 source_pack,
             });
         }

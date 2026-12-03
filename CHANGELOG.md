@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `PolicyRuleConfig` now uses `deny_unknown_fields` everywhere — a typo'd predicate (e.g. `raete_limit_rps`) fails compilation instead of silently weakening a policy.
 - **Policy Dry-Run & Diff Preview (`INV-34`):**
   - New admin endpoint `POST /_edgegate/admin/policy/dry_run` compiles a candidate TOML config in-memory and returns validity + compile errors, or the semantic policy diff vs. live (`added`/`removed` canonical fingerprints, unchanged count, pack manifests) — read-only, nothing applied, capped at 200 diff entries with a truncation flag.
+- **Expressive Policy Predicates — Deny Rules & Forbidden Headers (`INV-35`):**
+  - `[[policies]]` gains `action = "deny"` with **deny-precedence**: any fully-matching deny rule denies the request regardless of declaration order, enabling carve-outs (e.g. allow `/v1/*` except `/v1/admin/*`) that were previously impossible under first-match-wins. Deny rules may not set allow-side-effect fields (`rate_limit_*`, `max_body_bytes`, `blocked_body_substrings`, `allowed_jsonrpc_methods`) — compile fails closed.
+  - New `forbidden_headers` predicate blocks requests carrying listed header names (case-insensitive), on both allow and deny rules.
+  - `action` and `forbidden_headers` are part of `CompiledPolicyRule::fingerprint()`, so dry-run diffs (`INV-34`) and reload history (`INV-31`) reflect them; `explain_request` (`INV-28`) evaluates deny rules first and reports `explicit-deny` decisions with per-rule traces.
 
 ---
 

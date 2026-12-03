@@ -6,7 +6,7 @@ Scope: what EdgeGate **is** responsible for enforcing, what it explicitly is
 legitimately expand without overclaiming.
 
 This document complements `docs/THREAT_MODEL.md` (milestone-scoped threat
-analysis) and `SECURITY.md` (INV-01–INV-33 invariant registry). It exists to
+analysis) and `SECURITY.md` (INV-01–INV-35 invariant registry). It exists to
 pin the trust boundary **before** any new security-intelligence surface is
 built, per program directive.
 
@@ -96,7 +96,7 @@ tests (`tests/adversarial_security.rs`, `tests/milestone*.rs`).
 
 | Program goal | Current state | Honest gap |
 |---|---|---|
-| Policy-as-code enforcement | TOML config, hot reload, default-deny, 34 invariants, read-only policy explain/dry-run (`INV-28`), reload-time policy diff + change history (`INV-31`), verified SHA-256-pinned reusable policy packs with provenance (`INV-33`), candidate-config dry-run + semantic diff preview (`INV-34`) | No expressive policy language (CEL/Rego), no cryptographic pack *signing* (hash pinning verifies integrity against a config-supplied digest, not authenticity — no signing key exists), dry-run diffs policies only (workloads/routes/secrets changes are not diffed) |
+| Policy-as-code enforcement | TOML config, hot reload, default-deny, 35 invariants, read-only policy explain/dry-run (`INV-28`), reload-time policy diff + change history (`INV-31`), verified SHA-256-pinned reusable policy packs with provenance (`INV-33`), candidate-config dry-run + semantic diff preview (`INV-34`), deny-precedence carve-out rules + forbidden-header predicates (`INV-35`) | No CEL/Rego-style expressive language (deny rules + header/query predicates only), no cryptographic pack *signing* (hash pinning verifies integrity against a config-supplied digest, not authenticity — no signing key exists), dry-run diffs policies only (workloads/routes/secrets changes are not diffed) |
 | Identity-aware access | Static tokens + rollover, UDS binding, inbound mTLS, RBAC roles | No federated identity (OIDC/JWT/SPIFFE), no short-lived workload credentials, no posture/device signals, identity is config-static |
 | Dependency intelligence | `cargo audit` in CI only | Nothing at runtime: no upstream dependency/reputation scoring, no egress destination risk, no response-header version detection, no SBOM/signing story beyond release artifacts |
 | Authorized threat telemetry | Hash-chained audit, replay buffer, Prometheus, JSON logs, OTLP/HTTP JSON export (`INV-29`), detection-event taxonomy + severity tiers + signed webhook egress (`INV-32`, `[telemetry.webhook]`) | No syslog/SIEM-native egress beyond OTLP+webhook, no alerting rules or correlation, audit chain is local-only (export is lossy-by-design) |

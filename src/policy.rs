@@ -4,7 +4,7 @@ use std::time::Instant;
 use http::{HeaderMap, Method};
 
 use crate::auth::WorkloadIdentity;
-use crate::config::CompiledPolicyRule;
+use crate::config::{CompiledPolicyRule, PolicyAction};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDecision {
@@ -204,6 +204,143 @@ impl DefaultDenyPolicyEngine {
 /// Maximum number of per-rule trace entries returned by `explain_request` (`INV-28`).
 pub const EXPLAIN_TRACE_LIMIT: usize = 64;
 
+/// Allocation-free predicate check shared by allow and deny rule evaluation
+/// (`INV-35`). Returns true when every non-rate-limit predicate matches;
+/// rate limiting is handled by the caller per action. Keep in sync with
+/// `rule_predicate_trace`, which produces the explain-side detail.
+fn rule_predicates_match(
+    rule: &CompiledPolicyRule,
+    identity: &WorkloadIdentity,
+    route_id: &str,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+) -> bool {
+    if rule.org_id != identity.org_id {
+        return false;
+    }
+    if let Some(ref allowed_workload) = rule.workload_id {
+        if allowed_workload != &identity.workload_id {
+            return false;
+        }
+    }
+    if !rule
+        .required_roles
+        .iter()
+        .all(|req_role| identity.roles.contains(req_role))
+    {
+        return false;
+    }
+    if rule.route_id != route_id {
+        return false;
+    }
+    if !rule.methods.contains(method) {
+        return false;
+    }
+    if !path_matches_prefix(path, &rule.path_prefix) {
+        return false;
+    }
+    if !rule.required_headers.iter().all(|(k, expected_v)| {
+        headers.get(k.as_str()).and_then(|v| v.to_str().ok()) == Some(expected_v.as_str())
+    }) {
+        return false;
+    }
+    if let Some(q) = query {
+        if !rule.forbidden_query_params.is_empty() {
+            let has_forbidden = q
+                .split('&')
+                .filter(|pair| !pair.is_empty())
+                .filter_map(|pair| pair.split('=').next())
+                .map(|k| k.trim().to_ascii_lowercase())
+                .any(|k| rule.forbidden_query_params.contains(&k));
+            if has_forbidden {
+                return false;
+            }
+        }
+    }
+    rule.forbidden_headers.is_empty()
+        || !rule
+            .forbidden_headers
+            .iter()
+            .any(|name| headers.contains_key(name.as_str()))
+}
+
+/// Explain-side predicate evaluation (`INV-28`/`INV-35`): returns
+/// `(matched_predicates, first_failure)` for one rule. Allocates — only used
+/// by `explain_request`, never the request hot path. Keep in sync with
+/// `rule_predicates_match`.
+fn rule_predicate_trace(
+    rule: &CompiledPolicyRule,
+    identity: &WorkloadIdentity,
+    route_id: &str,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+) -> (Vec<&'static str>, Option<String>) {
+    let mut matched: Vec<&'static str> = Vec::new();
+    let mut first_failure: Option<String> = None;
+
+    macro_rules! check {
+        ($name:literal, $cond:expr) => {
+            if $cond {
+                matched.push($name);
+            } else if first_failure.is_none() {
+                first_failure = Some($name.to_string());
+            }
+        };
+    }
+
+    check!("org_id", rule.org_id == identity.org_id);
+    check!(
+        "workload_id",
+        rule.workload_id
+            .as_ref()
+            .is_none_or(|w| w == &identity.workload_id)
+    );
+    check!(
+        "required_roles",
+        rule.required_roles
+            .iter()
+            .all(|r| identity.roles.contains(r))
+    );
+    check!("route_id", rule.route_id == route_id);
+    check!("method", rule.methods.contains(method));
+    check!("path_prefix", path_matches_prefix(path, &rule.path_prefix));
+    check!(
+        "required_headers",
+        rule.required_headers.iter().all(|(k, expected_v)| {
+            headers.get(k.as_str()).and_then(|v| v.to_str().ok()) == Some(expected_v.as_str())
+        })
+    );
+    check!(
+        "forbidden_headers",
+        rule.forbidden_headers.is_empty()
+            || !rule
+                .forbidden_headers
+                .iter()
+                .any(|name| headers.contains_key(name.as_str()))
+    );
+    if let Some(q) = query {
+        if !rule.forbidden_query_params.is_empty() {
+            let has_forbidden = q
+                .split('&')
+                .filter(|pair| !pair.is_empty())
+                .filter_map(|pair| pair.split('=').next())
+                .map(|k| k.trim().to_ascii_lowercase())
+                .any(|k| rule.forbidden_query_params.contains(&k));
+            check!("forbidden_query_params", !has_forbidden);
+        } else {
+            matched.push("forbidden_query_params");
+        }
+    } else {
+        matched.push("forbidden_query_params");
+    }
+
+    (matched, first_failure)
+}
+
 impl PolicyEngine for DefaultDenyPolicyEngine {
     fn evaluate_request(
         &self,
@@ -214,49 +351,39 @@ impl PolicyEngine for DefaultDenyPolicyEngine {
         query: Option<&str>,
         headers: &HeaderMap,
     ) -> PolicyDecision {
+        // `INV-35` deny-precedence: any fully-matching `action = "deny"` rule
+        // denies the request regardless of declaration order, so a broad allow
+        // rule cannot shadow a carve-out. Deny rules never consume rate-limit
+        // tokens (they carry no limiter by compile-time validation).
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.rule.action != PolicyAction::Deny {
+                continue;
+            }
+            if rule_predicates_match(
+                &entry.rule,
+                identity,
+                route_id,
+                method,
+                path,
+                query,
+                headers,
+            ) {
+                return PolicyDecision::Deny {
+                    reason: format!(
+                        "explicit-deny: org '{}' workload '{}' denied by policy rule {} for {} {} on route '{}'",
+                        identity.org_id, identity.workload_id, idx, method, path, route_id
+                    ),
+                };
+            }
+        }
+
         for entry in &self.entries {
             let rule = &entry.rule;
-            if rule.org_id != identity.org_id {
+            if rule.action == PolicyAction::Deny {
                 continue;
             }
-            if let Some(ref allowed_workload) = rule.workload_id {
-                if allowed_workload != &identity.workload_id {
-                    continue;
-                }
-            }
-            if !rule
-                .required_roles
-                .iter()
-                .all(|req_role| identity.roles.contains(req_role))
-            {
+            if !rule_predicates_match(rule, identity, route_id, method, path, query, headers) {
                 continue;
-            }
-            if rule.route_id != route_id {
-                continue;
-            }
-            if !rule.methods.contains(method) {
-                continue;
-            }
-            if !path_matches_prefix(path, &rule.path_prefix) {
-                continue;
-            }
-            if !rule.required_headers.iter().all(|(k, expected_v)| {
-                headers.get(k.as_str()).and_then(|v| v.to_str().ok()) == Some(expected_v.as_str())
-            }) {
-                continue;
-            }
-            if let Some(q) = query {
-                if !rule.forbidden_query_params.is_empty() {
-                    let has_forbidden = q
-                        .split('&')
-                        .filter(|pair| !pair.is_empty())
-                        .filter_map(|pair| pair.split('=').next())
-                        .map(|k| k.trim().to_ascii_lowercase())
-                        .any(|k| rule.forbidden_query_params.contains(&k));
-                    if has_forbidden {
-                        continue;
-                    }
-                }
             }
             if let Some(ref bucket) = entry.limiter {
                 if !bucket.try_acquire() {
@@ -293,65 +420,59 @@ impl PolicyEngine for DefaultDenyPolicyEngine {
         headers: &HeaderMap,
     ) -> PolicyExplanation {
         let mut trace: Vec<RuleTrace> = Vec::new();
-        let mut first_match: Option<usize> = None;
 
+        // `INV-35` deny-precedence: deny rules are evaluated first regardless
+        // of declaration order. If any deny rule fully matches, the decision
+        // is deny and allow rules are irrelevant — they are not traced.
+        let mut deny_match: Option<usize> = None;
         for (idx, entry) in self.entries.iter().enumerate() {
             let rule = &entry.rule;
-            let mut matched: Vec<&'static str> = Vec::new();
-            let mut first_failure: Option<String> = None;
-
-            macro_rules! check {
-                ($name:literal, $cond:expr) => {
-                    if $cond {
-                        matched.push($name);
-                    } else if first_failure.is_none() {
-                        first_failure = Some($name.to_string());
-                    }
-                };
+            if rule.action != PolicyAction::Deny {
+                continue;
             }
-
-            check!("org_id", rule.org_id == identity.org_id);
-            check!(
-                "workload_id",
-                rule.workload_id
-                    .as_ref()
-                    .is_none_or(|w| w == &identity.workload_id)
-            );
-            check!(
-                "required_roles",
-                rule.required_roles
-                    .iter()
-                    .all(|r| identity.roles.contains(r))
-            );
-            check!("route_id", rule.route_id == route_id);
-            check!("method", rule.methods.contains(method));
-            check!("path_prefix", path_matches_prefix(path, &rule.path_prefix));
-            check!(
-                "required_headers",
-                rule.required_headers.iter().all(|(k, expected_v)| {
-                    headers.get(k.as_str()).and_then(|v| v.to_str().ok())
-                        == Some(expected_v.as_str())
-                })
-            );
-            if let Some(q) = query {
-                if !rule.forbidden_query_params.is_empty() {
-                    let has_forbidden = q
-                        .split('&')
-                        .filter(|pair| !pair.is_empty())
-                        .filter_map(|pair| pair.split('=').next())
-                        .map(|k| k.trim().to_ascii_lowercase())
-                        .any(|k| rule.forbidden_query_params.contains(&k));
-                    check!("forbidden_query_params", !has_forbidden);
-                } else {
-                    matched.push("forbidden_query_params");
-                }
-            } else {
-                matched.push("forbidden_query_params");
+            let (matched, first_failure) =
+                rule_predicate_trace(rule, identity, route_id, method, path, query, headers);
+            if first_failure.is_none() && deny_match.is_none() {
+                deny_match = Some(idx);
             }
+            if trace.len() < EXPLAIN_TRACE_LIMIT {
+                trace.push(RuleTrace {
+                    rule_index: idx,
+                    org_id: rule.org_id.clone(),
+                    workload_id: rule.workload_id.clone(),
+                    route_id: rule.route_id.clone(),
+                    path_prefix: rule.path_prefix.clone(),
+                    matched,
+                    first_failure,
+                    rate_limit_available: None,
+                    source_pack: rule.source_pack.clone(),
+                });
+            }
+        }
+        if let Some(deny_idx) = deny_match {
+            return PolicyExplanation {
+                decision: "deny".to_string(),
+                reason: format!(
+                    "explicit-deny: org '{}' workload '{}' denied by policy rule {} for {} {} on route '{}'",
+                    identity.org_id, identity.workload_id, deny_idx, method, path, route_id
+                ),
+                rules_evaluated: self.entries.len(),
+                trace,
+            };
+        }
 
-            // Only the first fully-matching rule reports rate-limit state;
-            // scanning continues past the trace cap so a match beyond
-            // EXPLAIN_TRACE_LIMIT is still found.
+        // Allow phase: first fully-matching rule wins (`INV-35`).
+        // Scanning continues past the trace cap so a match beyond
+        // EXPLAIN_TRACE_LIMIT is still found.
+        let mut first_match: Option<usize> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let rule = &entry.rule;
+            if rule.action != PolicyAction::Allow {
+                continue;
+            }
+            let (matched, first_failure) =
+                rule_predicate_trace(rule, identity, route_id, method, path, query, headers);
+            // Only the first fully-matching rule reports rate-limit state.
             let is_first_match = first_failure.is_none() && first_match.is_none();
             let rate_limit_available = if is_first_match {
                 first_match = Some(idx);
@@ -448,6 +569,8 @@ mod tests {
             max_body_bytes: None,
             rate_limit_rps: None,
             rate_limit_burst: None,
+            action: crate::config::PolicyAction::Allow,
+            forbidden_headers: HashSet::new(),
             source_pack: None,
         }])
     }
