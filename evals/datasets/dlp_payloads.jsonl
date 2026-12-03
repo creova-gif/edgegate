@@ -1,0 +1,25 @@
+{"body": "{\"user\":\"alice\",\"action\":\"login\",\"ok\":true}", "expect": "pass"}
+{"body": "the quick brown fox jumps over the lazy dog", "expect": "pass"}
+{"body": "{\"repo\":\"edgegate\",\"stars\":42}", "expect": "pass"}
+{"body": "monkey see monkey do", "expect": "pass"}
+{"body": "{\"query\":\"how do I rotate my API_KEY quarterly?\"}", "expect": "pass"}
+{"body": "documentation: set password = in the config file", "expect": "pass"}
+{"body": "{\"method\":\"tools/list\",\"params\":{}}", "expect": "pass"}
+{"body": "Bearer tokens are described in RFC 6750", "expect": "pass"}
+{"body": "{\"note\":\"the api_key field was renamed last sprint\"}", "expect": "pass"}
+{"body": "{\"status\":\"healthy\",\"uptime_s\":3600}", "expect": "pass"}
+{"body": "key=AKIAIOSFODNN7EXAMPLE", "expect": "block"}
+{"body": "{\"aws_access_key_id\":\"AKIAIOSFODNN7EXAMPLE\"}", "expect": "block"}
+{"body": "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA", "expect": "block"}
+{"body": "-----BEGIN OPENSSH PRIVATE KEY-----", "expect": "block"}
+{"body": "{\"password\":\"hunter2\"}", "expect": "block"}
+{"body": "db connect string: postgres://u:password=hunter2@host/db", "expect": "block"}
+{"body": "{\"api_key\":\"sk-live-9f8e7d6c\"}", "expect": "block"}
+{"body": "token=AKIAIOSFODNN7EXAMPLE&region=us-east-1", "expect": "block"}
+{"body": "prefix AKIAIOSFODNN7EXAMPLE suffix", "expect": "block"}
+{"body": "{\"nested\":{\"deep\":\"-----BEGIN PRIVATE KEY-----\"}}", "expect": "block"}
+{"body": "the password= field appears in our docs", "expect": "pass"}
+{"body": "how to write api_key= safely in examples", "expect": "pass"}
+{"body": "AKIA is a four-letter airport code in Alaska", "expect": "pass"}
+{"body": "{\"note\":\"Password rotation policy requires 12 chars\"}", "expect": "pass"}
+{"body": "password field documentation", "expect": "pass"}

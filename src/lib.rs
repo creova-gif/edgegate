@@ -2,6 +2,7 @@ pub mod auth;
 pub mod config;
 pub mod console;
 pub mod export;
+pub mod guards;
 pub mod lb;
 pub mod policy;
 pub mod pool;

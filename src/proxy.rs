@@ -1271,10 +1271,9 @@ impl EdgeGateProxy {
         };
 
         // Step 4b: Egress DLP Request Payload Guard (`Milestone 8`) BEFORE upstream selection.
-        if let Some(matched_pat) = blocked_body_substrings.iter().find(|pat| {
-            let needle = pat.as_bytes();
-            !needle.is_empty() && collected.windows(needle.len()).any(|w| w == needle)
-        }) {
+        if let Some(matched_pat) =
+            crate::guards::dlp_blocked_match(&collected, &blocked_body_substrings)
+        {
             let latency_us = started.elapsed().as_micros() as u64;
             self.telemetry.record_dlp_blocked();
             self.telemetry.record_replay(ReplayRecord {
@@ -1310,27 +1309,7 @@ impl EdgeGateProxy {
 
         // Step 4c: JSON-RPC 2.0 / MCP Tool-Call Method Allowlist Guard (`Milestone 9`) BEFORE upstream selection.
         if let Some(ref allowed_methods) = allowed_jsonrpc_methods {
-            let is_allowed = match serde_json::from_slice::<serde_json::Value>(&collected) {
-                Ok(serde_json::Value::Object(map)) => {
-                    map.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0")
-                        && map.get("method").and_then(|v| v.as_str()).is_some_and(|m| {
-                            !m.is_empty() && allowed_methods.iter().any(|am| am == m)
-                        })
-                }
-                Ok(serde_json::Value::Array(items)) if !items.is_empty() => {
-                    items.iter().all(|item| {
-                        if let serde_json::Value::Object(map) = item {
-                            map.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0")
-                                && map.get("method").and_then(|v| v.as_str()).is_some_and(|m| {
-                                    !m.is_empty() && allowed_methods.iter().any(|am| am == m)
-                                })
-                        } else {
-                            false
-                        }
-                    })
-                }
-                _ => false,
-            };
+            let is_allowed = crate::guards::jsonrpc_request_allowed(&collected, allowed_methods);
 
             if !is_allowed {
                 let latency_us = started.elapsed().as_micros() as u64;

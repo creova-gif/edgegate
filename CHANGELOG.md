@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Detection-Event Taxonomy & Signed Webhook Egress (`INV-32`):**
   - Every exported security event now carries a deterministic `event_class` (`allowed`, `auth_failure`, `policy_denied`, `payload_limit`, `rate_limited`, `upstream_error`, `gateway_error`, `blocked`) and `severity` (`info`/`warn`/`error`) derived from the decision and `INV-30` risk score — a notification-routing taxonomy, not a detection claim.
   - New `[telemetry.webhook]` config POSTs severity-gated (`min_severity`, default `warn`) event batches to an operator URL with optional headers and optional HMAC-SHA256 signing via `secret_env` (`X-EdgeGate-Signature`/`X-EdgeGate-Timestamp`); lossy buffering is observable via `edgegate_telemetry_webhook_{dropped,failures}_total`.
+- **Security Evaluation Framework v0 (Milestone 16):**
+  - Labeled JSONL corpora under `evals/datasets/` measure false-positive/false-negative rates for the path validator (`INV-01`), egress DLP guard, and JSON-RPC method allowlist (`INV-22`) via shared pure predicates in `src/guards.rs`.
+  - `tests/milestone16_evaluation_framework.rs` computes confusion matrices (precision/recall/F1/FPR), asserts zero false negatives on labeled attacks, and prints metrics; methodology + baseline in `docs/security/EVALUATION.md`. First run caught and fixed a real gap: `=`-only DLP patterns missed JSON-shaped secrets.
 
 ---
 

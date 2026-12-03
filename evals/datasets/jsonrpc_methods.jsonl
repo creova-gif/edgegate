@@ -1,0 +1,23 @@
+{"body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}", "expect": "allow"}
+{"body": "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\"}}", "expect": "allow"}
+{"body": "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}", "expect": "allow"}
+{"body": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}]", "expect": "allow"}
+{"body": "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"x\"}}", "expect": "allow"}
+{"body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/delete\"}", "expect": "deny"}
+{"body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"admin/shutdown\"}", "expect": "deny"}
+{"body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\"}", "expect": "deny"}
+{"body": "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"tools/list\"}", "expect": "deny"}
+{"body": "{\"id\":1,\"method\":\"tools/list\"}", "expect": "deny"}
+{"body": "{\"jsonrpc\":\"2.0\",\"id\":1}", "expect": "deny"}
+{"body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\"}", "expect": "deny"}
+{"body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":42}", "expect": "deny"}
+{"body": "{not valid json", "expect": "deny"}
+{"body": "[]", "expect": "deny"}
+{"body": "null", "expect": "deny"}
+{"body": "\"tools/list\"", "expect": "deny"}
+{"body": "42", "expect": "deny"}
+{"body": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"admin/shutdown\"}]", "expect": "deny"}
+{"body": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"},42]", "expect": "deny"}
+{"body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"TOOLS/LIST\"}", "expect": "deny"}
+{"body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\" tools/list\"}", "expect": "deny"}
+{"body": "", "expect": "deny"}
