@@ -3,6 +3,7 @@ pub mod config;
 pub mod console;
 pub mod export;
 pub mod guards;
+pub mod jwt;
 pub mod lb;
 pub mod policy;
 pub mod pool;

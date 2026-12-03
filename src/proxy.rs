@@ -240,7 +240,10 @@ impl RuntimeSnapshot {
         config: Arc<CompiledConfig>,
         prev_pool: Option<&ConnectionPool>,
     ) -> Self {
-        let auth = Arc::new(HeaderTokenAuthenticator::new(config.workloads.clone()));
+        let auth = Arc::new(HeaderTokenAuthenticator::new(
+            config.workloads.clone(),
+            config.jwt_workloads.clone(),
+        ));
         let policy = Arc::new(DefaultDenyPolicyEngine::new(config.policies.clone()));
         let secrets = Arc::new(MockSecretProvider::from_compiled(config.secrets.clone()));
         let router = Router::new(config.routes.clone());

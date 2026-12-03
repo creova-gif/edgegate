@@ -158,7 +158,8 @@ fn main() {
 
     // --- INV-02: constant-time token authentication ---
     let config = bench_config(64);
-    let authenticator = HeaderTokenAuthenticator::new(config.workloads.clone());
+    let authenticator =
+        HeaderTokenAuthenticator::new(config.workloads.clone(), config.jwt_workloads.clone());
     let mut auth_headers = HeaderMap::new();
     auth_headers.insert(
         WORKLOAD_TOKEN_HEADER,

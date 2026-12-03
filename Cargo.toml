@@ -12,6 +12,7 @@ categories = ["network-programming", "web-programming::http-server"]
 
 [dependencies]
 arc-swap = "1.7"
+base64 = "0.22"
 bytes = "1.7"
 clap = { version = "4.5", features = ["derive"] }
 hex = "0.4"

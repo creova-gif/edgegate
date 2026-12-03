@@ -6,7 +6,7 @@ Scope: what EdgeGate **is** responsible for enforcing, what it explicitly is
 legitimately expand without overclaiming.
 
 This document complements `docs/THREAT_MODEL.md` (milestone-scoped threat
-analysis) and `SECURITY.md` (INV-01–INV-35 invariant registry). It exists to
+analysis) and `SECURITY.md` (INV-01–INV-36 invariant registry). It exists to
 pin the trust boundary **before** any new security-intelligence surface is
 built, per program directive.
 
@@ -87,7 +87,9 @@ tests (`tests/adversarial_security.rs`, `tests/milestone*.rs`).
   upstream quota within their rate limits.
 - **Identity proof beyond configured credentials** — EdgeGate authenticates
   *tokens/certificates it is configured with*; it does not verify workload
-  provenance (no SPIFFE, no OIDC, no attestation).
+  provenance (no SPIFFE, no attestation). JWT bearer auth (`INV-36`) accepts
+  IdP-issued tokens but with a symmetric HS256 secret — it proves possession
+  of a configured credential, not workload provenance.
 - **Content-level threat detection** — DLP is substring matching on bounded
   bodies; there is no malware scanning, no semantic analysis, no threat-intel
   feed correlation.
@@ -96,8 +98,8 @@ tests (`tests/adversarial_security.rs`, `tests/milestone*.rs`).
 
 | Program goal | Current state | Honest gap |
 |---|---|---|
-| Policy-as-code enforcement | TOML config, hot reload, default-deny, 35 invariants, read-only policy explain/dry-run (`INV-28`), reload-time policy diff + change history (`INV-31`), verified SHA-256-pinned reusable policy packs with provenance (`INV-33`), candidate-config dry-run + semantic diff preview (`INV-34`), deny-precedence carve-out rules + forbidden-header predicates (`INV-35`) | No CEL/Rego-style expressive language (deny rules + header/query predicates only), no cryptographic pack *signing* (hash pinning verifies integrity against a config-supplied digest, not authenticity — no signing key exists), dry-run diffs policies only (workloads/routes/secrets changes are not diffed) |
-| Identity-aware access | Static tokens + rollover, UDS binding, inbound mTLS, RBAC roles | No federated identity (OIDC/JWT/SPIFFE), no short-lived workload credentials, no posture/device signals, identity is config-static |
+| Policy-as-code enforcement | TOML config, hot reload, default-deny, 36 invariants, read-only policy explain/dry-run (`INV-28`), reload-time policy diff + change history (`INV-31`), verified SHA-256-pinned reusable policy packs with provenance (`INV-33`), candidate-config dry-run + semantic diff preview (`INV-34`), deny-precedence carve-out rules + forbidden-header predicates (`INV-35`) | No CEL/Rego-style expressive language (deny rules + header/query predicates only), no cryptographic pack *signing* (hash pinning verifies integrity against a config-supplied digest, not authenticity — no signing key exists), dry-run diffs policies only (workloads/routes/secrets changes are not diffed) |
+| Identity-aware access | Static tokens + rollover, UDS binding, inbound mTLS, RBAC roles, HS256 JWT bearer auth with iss/aud/sub/exp/nbf validation and optional IdP `roles` claim (`INV-36`, ADR-013) | No asymmetric JWT (RS256/ES256), no JWKS fetching/OIDC discovery, no SPIFFE/SVID attestation, no token revocation (expiry-only), roles-in-JWT is bearer-trust not proof of provenance |
 | Dependency intelligence | `cargo audit` in CI only | Nothing at runtime: no upstream dependency/reputation scoring, no egress destination risk, no response-header version detection, no SBOM/signing story beyond release artifacts |
 | Authorized threat telemetry | Hash-chained audit, replay buffer, Prometheus, JSON logs, OTLP/HTTP JSON export (`INV-29`), detection-event taxonomy + severity tiers + signed webhook egress (`INV-32`, `[telemetry.webhook]`) | No syslog/SIEM-native egress beyond OTLP+webhook, no alerting rules or correlation, audit chain is local-only (export is lossy-by-design) |
 | Risk prioritization | Deterministic `(decision, status) → (score, reason)` scoring on every audit event and OTLP attribute (`INV-30`) | No per-workload/route/destination risk aggregation, no behavioral baselines, no ML — scores are triage signals, not detections |
@@ -117,8 +119,9 @@ intelligence + ecosystem adoption** — in that dependency order:
    *see and explain* decisions.
 2. **Policy intelligence**: expressive-but-bounded policy language, versioned
    policy bundles, org security history (audit export).
-3. **Identity depth**: federated workload identity (OIDC/SPIFFE) — largest
-   design surface, needs its own ADR(s).
+3. **Identity depth**: JWT bearer auth shipped (`INV-36`, HS256-only per
+   ADR-013); remaining: asymmetric JWT + JWKS/OIDC discovery, SPIFFE/SVID,
+   revocation — each needs its own ADR.
 4. **Evaluation framework**: deterministic benchmarks + labeled datasets
    *before* any detection-quality claims.
 5. **Ecosystem**: verified policy packs, deployment profiles, integration

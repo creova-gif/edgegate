@@ -156,6 +156,27 @@ pub struct WorkloadConfig {
     pub roles: Vec<String>,
     #[serde(default)]
     pub max_concurrent_requests: Option<usize>,
+    /// Optional JWT bearer authentication (`INV-36`, ADR-013). When set, the
+    /// workload can authenticate with `Authorization: Bearer <jwt>` in
+    /// addition to (or instead of) a static token.
+    #[serde(default)]
+    pub jwt: Option<JwtAuthConfig>,
+}
+
+/// JWT bearer auth configuration for a workload (`INV-36`, ADR-013).
+/// HS256 only; the HMAC secret is resolved from `secret_env` at compile time
+/// and never stored inline.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JwtAuthConfig {
+    /// Required `iss` claim — must match exactly.
+    pub issuer: String,
+    /// Required `aud` claim — must be present in the token's audience
+    /// (string or array form).
+    pub audience: String,
+    /// Environment variable holding the HS256 HMAC secret. Resolved once at
+    /// config compile; the process must have it set or compilation fails.
+    pub secret_env: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -530,6 +551,8 @@ pub struct CompiledConfig {
     pub inbound_tls: Option<Arc<RustlsServerConfig>>,
     pub unix_listeners: Vec<CompiledUnixListener>,
     pub workloads: HashMap<[u8; 32], CompiledWorkload>,
+    /// JWT bearer workloads keyed by `workload_id` (`sub` claim) (`INV-36`).
+    pub jwt_workloads: HashMap<String, CompiledJwtWorkload>,
     pub pools: HashMap<String, CompiledPool>,
     pub routes: Vec<CompiledRoute>,
     pub policies: Vec<CompiledPolicyRule>,
@@ -587,6 +610,19 @@ pub struct CompiledWorkload {
     pub org_id: String,
     pub roles: HashSet<String>,
     pub max_concurrent_requests: Option<usize>,
+}
+
+/// JWT-authenticated workload (`INV-36`, ADR-013). Keyed by `sub` claim
+/// (= `workload_id`) in `CompiledConfig::jwt_workloads`.
+#[derive(Debug, Clone)]
+pub struct CompiledJwtWorkload {
+    pub workload: CompiledWorkload,
+    /// Expected `iss` claim (exact match).
+    pub issuer: String,
+    /// Expected `aud` claim (must be a member of the token's audience set).
+    pub audience: String,
+    /// HS256 HMAC secret resolved from `secret_env`; zeroized on drop.
+    pub secret: zeroize::Zeroizing<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -907,6 +943,7 @@ impl CompiledConfig {
         }
 
         let mut workloads = HashMap::with_capacity(raw.workloads.len());
+        let mut jwt_workloads: HashMap<String, CompiledJwtWorkload> = HashMap::new();
         for w in raw.workloads {
             if w.workload_id.trim().is_empty() || w.org_id.trim().is_empty() {
                 return Err(EdgeGateError::Config(
@@ -937,14 +974,14 @@ impl CompiledConfig {
                             w.workload_id
                         )));
                     }
-                    sha256_digest(plain.as_bytes())
+                    Some(sha256_digest(plain.as_bytes()))
                 }
-                (None, Some(hex_hash)) => decode_sha256_hex(&hex_hash).map_err(|msg| {
+                (None, Some(hex_hash)) => Some(decode_sha256_hex(&hex_hash).map_err(|msg| {
                     EdgeGateError::Config(format!(
                         "workload '{}' invalid token_sha256: {msg}",
                         w.workload_id
                     ))
-                })?,
+                })?),
                 (Some(_), Some(_)) => {
                     return Err(EdgeGateError::Config(format!(
                         "workload '{}' cannot set both token and token_sha256",
@@ -952,10 +989,14 @@ impl CompiledConfig {
                     )));
                 }
                 (None, None) => {
-                    return Err(EdgeGateError::Config(format!(
-                        "workload '{}' must set either token or token_sha256",
-                        w.workload_id
-                    )));
+                    if w.jwt.is_none() {
+                        return Err(EdgeGateError::Config(format!(
+                            "workload '{}' must set either token/token_sha256 or jwt",
+                            w.workload_id
+                        )));
+                    }
+                    // JWT-only workload (`INV-36`): no static token digest.
+                    None
                 }
             };
             let compiled_workload = CompiledWorkload {
@@ -964,14 +1005,64 @@ impl CompiledConfig {
                 roles: w.roles.into_iter().collect(),
                 max_concurrent_requests: w.max_concurrent_requests,
             };
-            if workloads
-                .insert(digest, compiled_workload.clone())
-                .is_some()
+            if let Some(digest) = digest {
+                if workloads
+                    .insert(digest, compiled_workload.clone())
+                    .is_some()
+                {
+                    return Err(EdgeGateError::Config(format!(
+                        "duplicate workload token detected for '{}'",
+                        w.workload_id
+                    )));
+                }
+            }
+            if digest.is_none()
+                && (w.secondary_token.is_some() || w.secondary_token_sha256.is_some())
             {
                 return Err(EdgeGateError::Config(format!(
-                    "duplicate workload token detected for '{}'",
+                    "workload '{}' sets secondary_token without a primary token",
                     w.workload_id
                 )));
+            }
+            if let Some(jwt) = w.jwt {
+                if jwt.issuer.trim().is_empty()
+                    || jwt.audience.trim().is_empty()
+                    || jwt.secret_env.trim().is_empty()
+                {
+                    return Err(EdgeGateError::Config(format!(
+                        "workload '{}' jwt requires non-empty issuer, audience, and secret_env",
+                        w.workload_id
+                    )));
+                }
+                let secret = std::env::var(&jwt.secret_env).map_err(|_| {
+                    EdgeGateError::Config(format!(
+                        "workload '{}' jwt secret_env '{}' is not set",
+                        w.workload_id, jwt.secret_env
+                    ))
+                })?;
+                if secret.is_empty() {
+                    return Err(EdgeGateError::Config(format!(
+                        "workload '{}' jwt secret_env '{}' resolved to an empty secret",
+                        w.workload_id, jwt.secret_env
+                    )));
+                }
+                if jwt_workloads
+                    .insert(
+                        w.workload_id.clone(),
+                        CompiledJwtWorkload {
+                            workload: compiled_workload.clone(),
+                            issuer: jwt.issuer,
+                            audience: jwt.audience,
+                            secret: zeroize::Zeroizing::new(secret),
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(EdgeGateError::Config(format!(
+                        "duplicate jwt workload_id '{}'",
+                        w.workload_id
+                    )));
+                }
             }
             let secondary_digest = match (w.secondary_token, w.secondary_token_sha256) {
                 (Some(plain), None) => {
@@ -1777,6 +1868,7 @@ impl CompiledConfig {
             inbound_tls,
             unix_listeners,
             workloads,
+            jwt_workloads,
             pools,
             routes,
             policies,

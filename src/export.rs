@@ -297,8 +297,9 @@ fn build_webhook_payload(events: &[ExportEvent]) -> String {
 }
 
 /// RFC 2106 HMAC-SHA256 implemented over the existing `sha2` dependency —
-/// used to sign webhook POST bodies when `secret_env` is configured.
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+/// used to sign webhook POST bodies when `secret_env` is configured, and to
+/// verify HS256 JWT signatures (`INV-36`).
+pub(crate) fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     const BLOCK: usize = 64;
     let mut k = [0u8; BLOCK];
     if key.len() > BLOCK {

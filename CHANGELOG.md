@@ -40,6 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `[[policies]]` gains `action = "deny"` with **deny-precedence**: any fully-matching deny rule denies the request regardless of declaration order, enabling carve-outs (e.g. allow `/v1/*` except `/v1/admin/*`) that were previously impossible under first-match-wins. Deny rules may not set allow-side-effect fields (`rate_limit_*`, `max_body_bytes`, `blocked_body_substrings`, `allowed_jsonrpc_methods`) — compile fails closed.
   - New `forbidden_headers` predicate blocks requests carrying listed header names (case-insensitive), on both allow and deny rules.
   - `action` and `forbidden_headers` are part of `CompiledPolicyRule::fingerprint()`, so dry-run diffs (`INV-34`) and reload history (`INV-31`) reflect them; `explain_request` (`INV-28`) evaluates deny rules first and reports `explicit-deny` decisions with per-rule traces.
+- **Workload JWT Bearer Authentication (`INV-36`, ADR-013):**
+  - `[[workloads]]` accepts `jwt = { issuer, audience, secret_env }` enabling `Authorization: Bearer <jwt>` auth alongside static tokens (token header wins when both present). HS256-only with strict `iss`/`aud`/`sub`/`exp`/`nbf` validation, 30s clock-skew leeway, and constant-time signature verification; `alg` must be exactly `"HS256"` so alg-confusion is impossible.
+  - Secret resolves from `secret_env` at compile into a `Zeroizing` wrapper; JWT-only workloads need no static token; duplicate JWT `workload_id`s and `secondary_token`-without-primary fail compilation. Optional `roles` claim replaces config roles (IdP is source of truth). No JWKS/RS256/SPIFFE/revocation in v0 — documented in ADR-013.
 
 ---
 
