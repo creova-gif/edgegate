@@ -6,7 +6,7 @@ Scope: what EdgeGate **is** responsible for enforcing, what it explicitly is
 legitimately expand without overclaiming.
 
 This document complements `docs/THREAT_MODEL.md` (milestone-scoped threat
-analysis) and `SECURITY.md` (INV-01–INV-30 invariant registry). It exists to
+analysis) and `SECURITY.md` (INV-01–INV-31 invariant registry). It exists to
 pin the trust boundary **before** any new security-intelligence surface is
 built, per program directive.
 
@@ -96,13 +96,13 @@ tests (`tests/adversarial_security.rs`, `tests/milestone*.rs`).
 
 | Program goal | Current state | Honest gap |
 |---|---|---|
-| Policy-as-code enforcement | TOML config, hot reload, default-deny, 30 invariants, read-only policy explain/dry-run (`INV-28`) | No expressive policy language (CEL/Rego), no versioned policy bundles or signed policy provenance, no policy diff on reload |
+| Policy-as-code enforcement | TOML config, hot reload, default-deny, 31 invariants, read-only policy explain/dry-run (`INV-28`), reload-time policy diff + change history (`INV-31`) | No expressive policy language (CEL/Rego), no versioned/signed policy bundles, no policy diff preview before apply |
 | Identity-aware access | Static tokens + rollover, UDS binding, inbound mTLS, RBAC roles | No federated identity (OIDC/JWT/SPIFFE), no short-lived workload credentials, no posture/device signals, identity is config-static |
 | Dependency intelligence | `cargo audit` in CI only | Nothing at runtime: no upstream dependency/reputation scoring, no egress destination risk, no response-header version detection, no SBOM/signing story beyond release artifacts |
 | Authorized threat telemetry | Hash-chained audit, replay buffer, Prometheus, JSON logs, OTLP/HTTP JSON export (`INV-29`, `[telemetry.otlp]`) | No syslog/webhook/SIEM egress beyond OTLP, no detection-event taxonomy, no alerting rules, audit chain is local-only (export is lossy-by-design) |
 | Risk prioritization | Deterministic `(decision, status) → (score, reason)` scoring on every audit event and OTLP attribute (`INV-30`) | No per-workload/route/destination risk aggregation, no behavioral baselines, no ML — scores are triage signals, not detections |
 | Secure integration patterns | CLI (`status`/`replay`/`audit`), admin API, console, Docker demo | No plugin/extension model, no published policy schema/OpenAPI, no IaC provider (Terraform), no GA SDK |
-| Evidence-backed reporting | Invariant registry, adversarial tests, audit-chain verification, benchmark claims in docs | No control-mapping (NIST/SOC 2/ISO), no automated evidence collection, no published eval results, no org security history export |
+| Evidence-backed reporting | Invariant registry, adversarial tests, audit-chain verification, benchmark harness + methodology, verifiable org security-history export (`INV-31`) | No control-mapping (NIST/SOC 2/ISO), no automated evidence collection, no published eval results, no cryptographic signing of exports (manifest hash is integrity, not authenticity) |
 | Security evaluation framework | `adversarial_security.rs`, milestone tests, docker-compose demo, deterministic security microbench harness (`benches/security_bench.rs`, `docs/security/BENCHMARK_METHODOLOGY.md`) | No labeled datasets, no FP-rate/detection-accuracy measurement, no eval CI gate, no end-to-end throughput/load harness |
 | Verified policy library / plugins / deployment profiles / org history | None | Entirely new surface: policy packs, verified bundles, org audit export |
 | Benchmarks (FP rate, detection accuracy, enforcement latency, remediation time, overhead) | Latency claims exist in docs; no reproducible harness | Need deterministic bench suite + published methodology before any claim |

@@ -28,7 +28,8 @@ use crate::auth::{
     HeaderTokenAuthenticator, TransportBoundAuthenticator, WorkloadAuthenticator, WorkloadIdentity,
 };
 use crate::config::{
-    sha256_digest, CompiledAwsSigV4, CompiledConfig, CompiledCorsConfig, CompiledWorkload,
+    diff_policy_rules, sha256_digest, CompiledAwsSigV4, CompiledConfig, CompiledCorsConfig,
+    CompiledWorkload,
 };
 use crate::lb::{LoadBalancer, PoolLoadBalancer};
 use crate::policy::{DefaultDenyPolicyEngine, PolicyDecision, PolicyEngine, PolicyExplanation};
@@ -316,12 +317,26 @@ impl EdgeGateProxy {
 
     fn swap_compiled(&self, compiled: Arc<CompiledConfig>) -> u64 {
         let prev = self.runtime.load();
+        // INV-31: diff the compiled policy rule sets across the reload and
+        // record organizational security history. A modified rule surfaces as
+        // one removal + one addition (rules carry no stable IDs).
+        let (added, removed) = diff_policy_rules(&prev.config.policies, &compiled.policies);
         let next = Arc::new(RuntimeSnapshot::from_config_reusing(
             compiled,
             Some(&prev.pool),
         ));
         self.runtime.store(next);
         let gen = self.telemetry.record_reload_success();
+        if !added.is_empty() || !removed.is_empty() {
+            self.telemetry
+                .record_policy_change(gen, added.len() as u64, removed.len() as u64);
+            info!(
+                config_generation = gen,
+                policies_added = added.len(),
+                policies_removed = removed.len(),
+                "edgegate_policy_change_detected"
+            );
+        }
         info!(
             config_generation = gen,
             "edgegate_config_reloaded_atomically"
@@ -660,6 +675,7 @@ impl EdgeGateProxy {
 
         // Step 0b: Authenticated Admin Control Plane (`Milestone 7` & `Milestone 8`).
         if path == "/_edgegate/admin/audit"
+            || path == "/_edgegate/admin/audit/export"
             || path == "/_edgegate/admin/pools"
             || path == "/_edgegate/admin/reload"
             || path == "/_edgegate/admin/secrets/rotate"
@@ -675,6 +691,23 @@ impl EdgeGateProxy {
                 *resp.status_mut() = StatusCode::OK;
                 resp.headers_mut()
                     .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                return resp;
+            }
+            if path == "/_edgegate/admin/audit/export" && req.method() == Method::GET {
+                // INV-31: portable, verifiable organizational security history —
+                // hash-chained audit ledger + policy-change records + manifest hash.
+                let body = Bytes::from(self.telemetry.security_history_json());
+                let mut resp =
+                    Response::new(Full::new(body).map_err(|never| match never {}).boxed());
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                resp.headers_mut().insert(
+                    "content-disposition",
+                    HeaderValue::from_static(
+                        "attachment; filename=\"edgegate-security-history.json\"",
+                    ),
+                );
                 return resp;
             }
             if path == "/_edgegate/admin/pools" && req.method() == Method::GET {

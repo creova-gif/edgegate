@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
 use sha2::{Digest, Sha256};
@@ -97,6 +98,21 @@ pub struct ReplayRecord {
     pub latency_us: u64,
 }
 
+/// Bounded record of a policy-set change observed across a hot reload
+/// (`INV-31`, `Milestone 13`). `added`/`removed` are counts of canonical rule
+/// fingerprints that entered/left the compiled policy set; a modified rule
+/// counts as one removal plus one addition.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PolicyChangeRecord {
+    pub config_generation: u64,
+    pub added: u64,
+    pub removed: u64,
+    pub timestamp_epoch_s: u64,
+}
+
+/// Maximum retained policy-change records.
+pub const POLICY_HISTORY_CAPACITY: usize = 64;
+
 /// Atomic request, decision, rate-limit, shadow, reload, retry, reflection-guard, secret-rotation,
 /// latency histogram, flight-recorder, and SHA-256 hash-chained audit ledger telemetry (`Milestone 7`).
 #[derive(Debug)]
@@ -133,6 +149,7 @@ pub struct Telemetry {
     replay_capacity: usize,
     replay_ring: Mutex<VecDeque<ReplayRecord>>,
     audit_ledger: Mutex<AuditLedgerState>,
+    policy_history: Mutex<VecDeque<PolicyChangeRecord>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +225,7 @@ impl Telemetry {
                 last_audit_hash: GENESIS_AUDIT_HASH.to_string(),
                 entries: VecDeque::with_capacity(cap),
             }),
+            policy_history: Mutex::new(VecDeque::with_capacity(POLICY_HISTORY_CAPACITY)),
         }
     }
 
@@ -293,6 +311,82 @@ impl Telemetry {
 
     pub fn record_reload_failure(&self) {
         self.reload_failures_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a policy-set change detected across a hot reload (`INV-31`).
+    /// Only called when the compiled rule set actually differs — a no-op
+    /// reload leaves no history entry.
+    pub fn record_policy_change(&self, config_generation: u64, added: u64, removed: u64) {
+        let record = PolicyChangeRecord {
+            config_generation,
+            added,
+            removed,
+            timestamp_epoch_s: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
+        let mut guard = match self.policy_history.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.len() >= POLICY_HISTORY_CAPACITY {
+            guard.pop_front();
+        }
+        guard.push_back(record);
+    }
+
+    /// Retained policy-change history, oldest first (`INV-31`).
+    pub fn policy_history(&self) -> Vec<PolicyChangeRecord> {
+        let guard = match self.policy_history.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.iter().cloned().collect()
+    }
+
+    /// Head hash of the audit ledger (`GENESIS` when empty) for export manifests.
+    pub fn audit_head_hash(&self) -> String {
+        let guard = match self.audit_ledger.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.last_audit_hash.clone()
+    }
+
+    /// Current config generation counter.
+    pub fn current_config_generation(&self) -> u64 {
+        self.config_generation.load(Ordering::Acquire)
+    }
+
+    /// Self-contained, verifiable organizational security-history export
+    /// (`INV-31`). Bundles the hash-chained audit ledger, policy-change
+    /// history, and a `manifest_sha256` over the canonical bundle body so a
+    /// recipient can verify integrity offline via
+    /// [`verify_security_history_json`].
+    pub fn security_history_json(&self) -> String {
+        let audit = serde_json::json!({
+            "valid": self.verify_audit_chain(),
+            "head_hash": self.audit_head_hash(),
+            "entries": self.audit_entries(),
+        });
+        let body = serde_json::json!({
+            "format": "edgegate-security-history/1",
+            "exported_at_epoch_s": SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            "config_generation": self.current_config_generation(),
+            "audit": audit,
+            "policy_changes": self.policy_history(),
+        });
+        let canonical = serde_json::to_string(&body).unwrap_or_default();
+        let manifest = hex::encode(sha2::Sha256::digest(canonical.as_bytes()));
+        let mut bundle = body;
+        bundle
+            .as_object_mut()
+            .map(|m| m.insert("manifest_sha256".to_string(), serde_json::json!(manifest)));
+        serde_json::to_string(&bundle).unwrap_or_else(|_| "{}".to_string())
     }
 
     pub fn record_shadow_outcome(&self, matched: bool) {
@@ -851,6 +945,66 @@ pub fn verify_audit_json(raw_json: &str) -> Result<usize, String> {
     }
 
     Ok(parsed.entries.len())
+}
+
+/// Verifies a raw JSON security-history bundle produced by
+/// [`Telemetry::security_history_json`] (`INV-31`). Checks the format tag,
+/// recomputes `manifest_sha256` over the canonical bundle body, verifies the
+/// embedded audit chain via [`verify_audit_json`], and cross-checks the
+/// declared `head_hash`. Returns `(audit_entries, policy_changes)` on success.
+pub fn verify_security_history_json(raw_json: &str) -> Result<(usize, usize), String> {
+    let mut bundle: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|e| format!("failed to parse security history JSON: {e}"))?;
+
+    if bundle.get("format").and_then(|v| v.as_str()) != Some("edgegate-security-history/1") {
+        return Err("unrecognized security history format".to_string());
+    }
+    let manifest = bundle
+        .get("manifest_sha256")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing manifest_sha256".to_string())?
+        .to_string();
+    if let Some(obj) = bundle.as_object_mut() {
+        obj.remove("manifest_sha256");
+    }
+    let canonical = serde_json::to_string(&bundle)
+        .map_err(|e| format!("failed to re-canonicalize bundle: {e}"))?;
+    let recomputed = hex::encode(Sha256::digest(canonical.as_bytes()));
+    if manifest != recomputed {
+        return Err("manifest_sha256 does not match bundle contents".to_string());
+    }
+
+    let audit = bundle
+        .get("audit")
+        .ok_or_else(|| "missing audit section".to_string())?;
+    if audit.get("valid").and_then(|v| v.as_bool()) != Some(true) {
+        return Err("bundle audit.valid is false".to_string());
+    }
+    let audit_json = serde_json::to_string(audit)
+        .map_err(|e| format!("failed to serialize audit section: {e}"))?;
+    let entries = verify_audit_json(&audit_json)?;
+
+    let head_hash = audit
+        .get("head_hash")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing audit.head_hash".to_string())?;
+    let last_entry_hash = audit
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.last())
+        .and_then(|e| e.get("entry_hash"))
+        .and_then(|v| v.as_str());
+    let expected_head = last_entry_hash.unwrap_or(GENESIS_AUDIT_HASH);
+    if head_hash != expected_head {
+        return Err("audit.head_hash does not match ledger tail".to_string());
+    }
+
+    let policy_changes = bundle
+        .get("policy_changes")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    Ok((entries, policy_changes))
 }
 
 pub fn init_json_logging() {

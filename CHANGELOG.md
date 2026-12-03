@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Security Microbenchmark Harness (`benches/security_bench.rs`):**
   - Zero-dependency `cargo bench` harness measuring per-call cost of INV-01 path validation, INV-02 token auth, INV-04 policy evaluation, INV-28 explain, INV-16 audit-chain append, and INV-30 risk scoring, with p50/p95/p99/p999 reporting.
   - Methodology and reporting rules in `docs/security/BENCHMARK_METHODOLOGY.md`; baseline recorded on Apple M5 / rustc 1.100.0.
+- **Policy-Change Provenance & Org Security History (`INV-31`):**
+  - Hot reloads now diff compiled policy rule sets via canonical fingerprints and record bounded `(config_generation, added, removed)` history.
+  - New `GET /_edgegate/admin/audit/export` endpoint serves a self-contained, offline-verifiable `edgegate-security-history/1` bundle (audit ledger + policy history + `manifest_sha256`).
 
 ---
 

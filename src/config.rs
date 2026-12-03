@@ -580,6 +580,94 @@ pub struct CompiledPolicyRule {
     pub rate_limit_burst: Option<u32>,
 }
 
+impl CompiledPolicyRule {
+    /// Deterministic canonical fingerprint of every predicate on this rule
+    /// (`INV-31` policy-intelligence diffing). Field order is fixed; set/map
+    /// fields are sorted so reordering config lines never produces a false diff.
+    pub fn fingerprint(&self) -> String {
+        let mut roles: Vec<&str> = self.required_roles.iter().map(String::as_str).collect();
+        roles.sort_unstable();
+        let mut methods: Vec<String> = self
+            .methods
+            .iter()
+            .map(|m| m.as_str().to_string())
+            .collect();
+        methods.sort_unstable();
+        let mut headers: Vec<(&str, &str)> = self
+            .required_headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        headers.sort_unstable();
+        let mut forbidden: Vec<&str> = self
+            .forbidden_query_params
+            .iter()
+            .map(String::as_str)
+            .collect();
+        forbidden.sort_unstable();
+        let mut blocked: Vec<&str> = self
+            .blocked_body_substrings
+            .iter()
+            .map(String::as_str)
+            .collect();
+        blocked.sort_unstable();
+        let mut jsonrpc: Vec<String> = self.allowed_jsonrpc_methods.clone().unwrap_or_default();
+        jsonrpc.sort_unstable();
+
+        format!(
+            "org={}|wl={}|roles={:?}|route={}|methods={:?}|prefix={}|headers={:?}|forbidden_q={:?}|blocked_body={:?}|jsonrpc={:?}|max_body={:?}|rl_rps={:?}|rl_burst={:?}",
+            self.org_id,
+            self.workload_id.as_deref().unwrap_or(""),
+            roles,
+            self.route_id,
+            methods,
+            self.path_prefix,
+            headers,
+            forbidden,
+            blocked,
+            jsonrpc,
+            self.max_body_bytes,
+            self.rate_limit_rps,
+            self.rate_limit_burst,
+        )
+    }
+}
+
+/// Computes the multiset diff between two compiled policy rule sets
+/// (`INV-31`). Returns `(added, removed)` canonical fingerprints — a modified
+/// rule surfaces as one removal plus one addition, which is the honest
+/// representation since rules carry no stable IDs.
+pub fn diff_policy_rules(
+    prev: &[CompiledPolicyRule],
+    next: &[CompiledPolicyRule],
+) -> (Vec<String>, Vec<String>) {
+    let mut prev_counts: HashMap<String, usize> = HashMap::new();
+    for rule in prev {
+        *prev_counts.entry(rule.fingerprint()).or_default() += 1;
+    }
+    let mut next_counts: HashMap<String, usize> = HashMap::new();
+    for rule in next {
+        *next_counts.entry(rule.fingerprint()).or_default() += 1;
+    }
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for (fp, count) in &next_counts {
+        let prev_count = prev_counts.get(fp).copied().unwrap_or(0);
+        for _ in prev_count..*count {
+            added.push(fp.clone());
+        }
+    }
+    for (fp, count) in &prev_counts {
+        let next_count = next_counts.get(fp).copied().unwrap_or(0);
+        for _ in next_count..*count {
+            removed.push(fp.clone());
+        }
+    }
+    added.sort_unstable();
+    removed.sort_unstable();
+    (added, removed)
+}
+
 impl CompiledConfig {
     pub fn from_file(path: &Path) -> Result<Arc<Self>, EdgeGateError> {
         let raw_text = std::fs::read_to_string(path).map_err(|e| {

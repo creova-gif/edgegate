@@ -153,9 +153,7 @@ fn main() {
         black_box(validate_request_path(black_box("/v1/repos/owner/repo")).is_ok());
     }));
     results.push(run("INV-01 validate_request_path (adversarial)", n, || {
-        black_box(
-            validate_request_path(black_box("/v1/%2e%2e/admin%2fsecrets")).is_err(),
-        );
+        black_box(validate_request_path(black_box("/v1/%2e%2e/admin%2fsecrets")).is_err());
     }));
 
     // --- INV-02: constant-time token authentication ---
