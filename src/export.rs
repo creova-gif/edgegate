@@ -12,13 +12,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use http::header::{HeaderName, CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use http::{HeaderValue, Method, Request};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
@@ -75,12 +76,25 @@ fn sni_host(authority: &str) -> String {
         .to_string()
 }
 
+/// Connection target shared by the OTLP and webhook sinks.
+struct PostTarget<'a> {
+    use_tls: bool,
+    authority: &'a str,
+    headers: &'a [(HeaderName, HeaderValue)],
+}
+
+/// Maximum webhook events buffered between flushes; overflow drops the
+/// *newest* arrivals and counts them (webhooks are notifications, not the
+/// audit ledger — loss is observable, never silent).
+const WEBHOOK_PENDING_CAP: usize = 256;
+
 pub async fn run_export_loop(
     mut rx: mpsc::Receiver<ExportEvent>,
     runtime: Arc<ArcSwap<RuntimeSnapshot>>,
     telemetry: Arc<Telemetry>,
 ) {
     let mut pending: Vec<ExportEvent> = Vec::new();
+    let mut webhook_pending: Vec<ExportEvent> = Vec::new();
     let mut next_flush = Instant::now();
 
     loop {
@@ -101,6 +115,24 @@ pub async fn run_export_loop(
             maybe_event = rx.recv() => {
                 match maybe_event {
                     Some(event) => {
+                        // INV-32: severity-gated webhook buffering. Evaluated
+                        // against the *current* config so hot reloads of
+                        // `min_severity` take effect on the next event.
+                        let webhook_min = runtime
+                            .load()
+                            .config
+                            .webhook
+                            .as_ref()
+                            .map(|w| w.min_severity);
+                        if let Some(min) = webhook_min {
+                            if event.severity >= min {
+                                if webhook_pending.len() >= WEBHOOK_PENDING_CAP {
+                                    telemetry.record_webhook_drop();
+                                } else {
+                                    webhook_pending.push(event.clone());
+                                }
+                            }
+                        }
                         pending.push(event);
                         let batch_size = runtime
                             .load()
@@ -111,18 +143,21 @@ pub async fn run_export_loop(
                             .unwrap_or(usize::MAX);
                         if pending.len() >= batch_size || Instant::now() >= next_flush {
                             flush_batch(&mut pending, &runtime, &telemetry).await;
+                            flush_webhook(&mut webhook_pending, &runtime, &telemetry).await;
                             next_flush = Instant::now() + flush_interval;
                         }
                     }
                     None => {
                         // Sender detached (shutdown): flush what remains, then exit.
                         flush_batch(&mut pending, &runtime, &telemetry).await;
+                        flush_webhook(&mut webhook_pending, &runtime, &telemetry).await;
                         return;
                     }
                 }
             }
             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_flush)) => {
                 flush_batch(&mut pending, &runtime, &telemetry).await;
+                flush_webhook(&mut webhook_pending, &runtime, &telemetry).await;
                 next_flush = Instant::now() + flush_interval;
             }
         }
@@ -146,13 +181,146 @@ async fn flush_batch(
     let body = build_otlp_logs_payload(&events);
     drop(snap);
 
-    match post_otlp_batch(&otlp, &body).await {
+    match post_json(
+        &PostTarget {
+            use_tls: otlp.use_tls,
+            authority: &otlp.authority,
+            headers: &otlp.headers,
+        },
+        &logs_path(&otlp),
+        &body,
+        None,
+    )
+    .await
+    {
         Ok(()) => debug!(count = events.len(), "edgegate_otlp_export_ok"),
         Err(err) => {
             telemetry.record_export_failure();
             warn!(error = %err, count = events.len(), "edgegate_otlp_export_failed");
         }
     }
+}
+
+/// Delivers severity-gated security events to `[telemetry.webhook]` (`INV-32`).
+/// Events that fail delivery stay pending for the next flush; arrivals beyond
+/// `WEBHOOK_PENDING_CAP` are dropped and counted.
+async fn flush_webhook(
+    pending: &mut Vec<ExportEvent>,
+    runtime: &Arc<ArcSwap<RuntimeSnapshot>>,
+    telemetry: &Arc<Telemetry>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let snap = runtime.load();
+    let Some(webhook) = snap.config.webhook.clone() else {
+        // Webhook disabled by config: drop buffered events silently.
+        pending.clear();
+        return;
+    };
+    // Re-filter against the live threshold: `min_severity` may have been
+    // raised by a hot reload since events were buffered.
+    let mut events = Vec::new();
+    let mut retained = Vec::with_capacity(pending.len());
+    for e in pending.drain(..) {
+        if e.severity >= webhook.min_severity {
+            events.push(e);
+        } else {
+            retained.push(e);
+        }
+    }
+    *pending = retained;
+    if events.is_empty() {
+        return;
+    }
+    let body = build_webhook_payload(&events);
+    let secret = webhook.secret.clone();
+    drop(snap);
+
+    match post_json(
+        &PostTarget {
+            use_tls: webhook.use_tls,
+            authority: &webhook.authority,
+            headers: &webhook.headers,
+        },
+        &webhook.path,
+        &body,
+        secret.as_deref(),
+    )
+    .await
+    {
+        Ok(()) => debug!(count = events.len(), "edgegate_webhook_export_ok"),
+        Err(err) => {
+            telemetry.record_webhook_failure();
+            // Re-buffer qualifying events for the next flush attempt
+            // (bounded by WEBHOOK_PENDING_CAP on the producer side).
+            let mut retry = events;
+            retry.append(pending);
+            *pending = retry;
+            warn!(error = %err, "edgegate_webhook_export_failed");
+        }
+    }
+}
+
+/// Builds the webhook JSON body: a batch array of sanitized security events
+/// (`INV-11`/`INV-32` contract — no headers, bodies, or secrets).
+fn build_webhook_payload(events: &[ExportEvent]) -> String {
+    let records: Vec<serde_json::Value> = events
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "seq": e.seq,
+                "request_id": e.request_id,
+                "trace_id": e.trace_id,
+                "org_id": e.org_id,
+                "workload_id": e.workload_id,
+                "route": e.route,
+                "decision": e.decision,
+                "status": e.status,
+                "risk_score": e.risk_score,
+                "risk_reason": e.risk_reason,
+                "latency_us": e.latency_us,
+                "entry_hash": e.entry_hash,
+                "config_generation": e.config_generation,
+                "event_class": e.event_class.as_str(),
+                "severity": e.severity.as_str(),
+                "severity_number": e.severity.otlp_number(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "source": "edgegate",
+        "version": env!("CARGO_PKG_VERSION"),
+        "events": records,
+    })
+    .to_string()
+}
+
+/// RFC 2106 HMAC-SHA256 implemented over the existing `sha2` dependency —
+/// used to sign webhook POST bodies when `secret_env` is configured.
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut k = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        k[..32].copy_from_slice(&digest);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
 }
 
 /// Builds the OTLP/HTTP JSON `logs` request body for a batch of events.
@@ -213,10 +381,18 @@ fn unix_nanos_now() -> String {
         .unwrap_or_else(|_| "0".to_string())
 }
 
-/// POSTs one serialized OTLP logs payload. Fresh connection per batch — export
-/// volume is low and collector endpoints are trusted operator infrastructure.
-async fn post_otlp_batch(cfg: &CompiledOtlpExport, body: &str) -> Result<(), String> {
-    let (host, port) = split_authority(&cfg.authority, cfg.use_tls);
+/// POSTs one serialized JSON payload to `path` on `target`. Fresh connection
+/// per batch — export volume is low and collector endpoints are trusted
+/// operator infrastructure. When `secret` is `Some`, the body is signed with
+/// `X-EdgeGate-Signature: sha256=<hmac>` over `"<unix_ts>.<body>"` plus an
+/// `X-EdgeGate-Timestamp` header (`INV-32`).
+async fn post_json(
+    target: &PostTarget<'_>,
+    path: &str,
+    body: &str,
+    secret: Option<&str>,
+) -> Result<(), String> {
+    let (host, port) = split_authority(target.authority, target.use_tls);
     let dial_addrs = format!("{host}:{port}");
     let mut last_err = String::new();
 
@@ -228,15 +404,15 @@ async fn post_otlp_batch(cfg: &CompiledOtlpExport, body: &str) -> Result<(), Str
     .await
     {
         Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
-        Ok(Err(e)) => return Err(format!("otlp endpoint resolve failed: {e}")),
-        Err(_) => return Err("otlp endpoint resolve timed out".to_string()),
+        Ok(Err(e)) => return Err(format!("export endpoint resolve failed: {e}")),
+        Err(_) => return Err("export endpoint resolve timed out".to_string()),
     };
     if resolved.is_empty() {
-        return Err("otlp endpoint resolved to no addresses".to_string());
+        return Err("export endpoint resolved to no addresses".to_string());
     }
 
     for addr in resolved {
-        match post_to_addr(cfg, addr, body).await {
+        match post_to_addr(target, addr, path, body, secret).await {
             Ok(()) => return Ok(()),
             Err(e) => last_err = e,
         }
@@ -245,71 +421,92 @@ async fn post_otlp_batch(cfg: &CompiledOtlpExport, body: &str) -> Result<(), Str
 }
 
 async fn post_to_addr(
-    cfg: &CompiledOtlpExport,
+    target: &PostTarget<'_>,
     addr: std::net::SocketAddr,
+    path: &str,
     body: &str,
+    secret: Option<&str>,
 ) -> Result<(), String> {
     let stream = tokio::time::timeout(EXPORT_REQUEST_TIMEOUT, TcpStream::connect(addr))
         .await
-        .map_err(|_| "otlp TCP connect timeout".to_string())?
-        .map_err(|e| format!("otlp TCP connect failed: {e}"))?;
+        .map_err(|_| "export TCP connect timeout".to_string())?
+        .map_err(|e| format!("export TCP connect failed: {e}"))?;
     let _ = stream.set_nodelay(true);
 
-    if cfg.use_tls {
+    if target.use_tls {
         let connector = tls_connector().ok_or_else(|| {
-            "otlp TLS connector unavailable (invalid CA configuration)".to_string()
+            "export TLS connector unavailable (invalid CA configuration)".to_string()
         })?;
-        let server_name = ServerName::try_from(sni_host(&cfg.authority))
-            .map_err(|e| format!("otlp invalid TLS server name: {e}"))?;
+        let server_name = ServerName::try_from(sni_host(target.authority))
+            .map_err(|e| format!("export invalid TLS server name: {e}"))?;
         let tls_stream = tokio::time::timeout(
             EXPORT_REQUEST_TIMEOUT,
             connector.connect(server_name, stream),
         )
         .await
-        .map_err(|_| "otlp TLS handshake timeout".to_string())?
-        .map_err(|e| format!("otlp TLS handshake failed: {e}"))?;
-        post_over_io(TokioIo::new(tls_stream), cfg, body).await
+        .map_err(|_| "export TLS handshake timeout".to_string())?
+        .map_err(|e| format!("export TLS handshake failed: {e}"))?;
+        post_over_io(TokioIo::new(tls_stream), target, path, body, secret).await
     } else {
-        post_over_io(TokioIo::new(stream), cfg, body).await
+        post_over_io(TokioIo::new(stream), target, path, body, secret).await
     }
 }
 
-async fn post_over_io<IO>(io: IO, cfg: &CompiledOtlpExport, body: &str) -> Result<(), String>
+async fn post_over_io<IO>(
+    io: IO,
+    target: &PostTarget<'_>,
+    path: &str,
+    body: &str,
+    secret: Option<&str>,
+) -> Result<(), String>
 where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
     let (mut sender, conn) = http1::handshake(io)
         .await
-        .map_err(|e| format!("otlp HTTP handshake failed: {e}"))?;
+        .map_err(|e| format!("export HTTP handshake failed: {e}"))?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
 
-    let path = logs_path(cfg);
     let mut req = Request::builder()
         .method(Method::POST)
-        .uri(path.as_str())
+        .uri(path)
         .body(Full::new(Bytes::from(body.to_string())))
-        .map_err(|e| format!("otlp request build failed: {e}"))?;
+        .map_err(|e| format!("export request build failed: {e}"))?;
 
     let headers = req.headers_mut();
-    for (name, value) in &cfg.headers {
+    for (name, value) in target.headers {
         headers.insert(name.clone(), value.clone());
     }
     headers.insert(
         HOST,
-        HeaderValue::from_str(&cfg.authority).map_err(|e| e.to_string())?,
+        HeaderValue::from_str(target.authority).map_err(|e| e.to_string())?,
     );
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.insert(
         CONTENT_LENGTH,
         HeaderValue::from_str(&body.len().to_string()).map_err(|e| e.to_string())?,
     );
+    if let Some(secret) = secret {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let signed = format!("{ts}.{body}");
+        let mac = hmac_sha256(secret.as_bytes(), signed.as_bytes());
+        if let Ok(sig) = HeaderValue::from_str(&format!("sha256={}", hex::encode(mac))) {
+            headers.insert(HeaderName::from_static("x-edgegate-signature"), sig);
+        }
+        if let Ok(tsv) = HeaderValue::from_str(&ts.to_string()) {
+            headers.insert(HeaderName::from_static("x-edgegate-timestamp"), tsv);
+        }
+    }
 
     let resp = tokio::time::timeout(EXPORT_REQUEST_TIMEOUT, sender.send_request(req))
         .await
-        .map_err(|_| "otlp export request timeout".to_string())?
-        .map_err(|e| format!("otlp export request failed: {e}"))?;
+        .map_err(|_| "export request timeout".to_string())?
+        .map_err(|e| format!("export request failed: {e}"))?;
 
     let status = resp.status();
     // Drain a bounded slice of the response body so the connection closes cleanly.
@@ -322,7 +519,7 @@ where
     if status.is_success() {
         Ok(())
     } else {
-        Err(format!("otlp collector returned HTTP {status}"))
+        Err(format!("export endpoint returned HTTP {status}"))
     }
 }
 

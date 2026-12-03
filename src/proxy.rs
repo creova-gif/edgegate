@@ -463,8 +463,9 @@ impl EdgeGateProxy {
         })?;
         info!(listen_addr = %local_addr, "edgegate_listening");
 
-        // Milestone 12 (INV-29): OTLP security telemetry export loop. Spawned
-        // unconditionally so hot reloads can enable/disable `[telemetry.otlp]`
+        // Milestone 12/13 (INV-29, INV-32): security telemetry export loop for
+        // OTLP batches and severity-gated webhooks. Spawned unconditionally so
+        // hot reloads can enable/disable `[telemetry.otlp]`/`[telemetry.webhook]`
         // without a restart; producers only pay a non-blocking `try_send`.
         let otlp_queue_capacity = self
             .runtime

@@ -28,6 +28,103 @@ pub struct ExportEvent {
     pub latency_us: u64,
     pub entry_hash: String,
     pub config_generation: u64,
+    /// Notification taxonomy class (`INV-32`).
+    pub event_class: SecurityEventClass,
+    /// Notification severity tier (`INV-32`).
+    pub severity: SecuritySeverity,
+}
+
+/// Coarse security-event classification derived deterministically from
+/// `(decision, status)` (`INV-32`). This is a notification taxonomy for
+/// telemetry/webhook routing — it does NOT identify which control fired;
+/// control-specific signals remain in the dedicated `edgegate_*_total`
+/// counters. `Allowed` is retained so exporters can filter noise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityEventClass {
+    Allowed,
+    AuthFailure,
+    PolicyDenied,
+    PayloadLimit,
+    RateLimited,
+    UpstreamError,
+    GatewayError,
+    Blocked,
+}
+
+impl SecurityEventClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::AuthFailure => "auth_failure",
+            Self::PolicyDenied => "policy_denied",
+            Self::PayloadLimit => "payload_limit",
+            Self::RateLimited => "rate_limited",
+            Self::UpstreamError => "upstream_error",
+            Self::GatewayError => "gateway_error",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+/// Notification severity tier (`INV-32`). Thresholds mirror the OTLP
+/// `severityNumber` mapping already used by the exporter (>=80 Error,
+/// >=50 Warn, else Info) so both sinks agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SecuritySeverity {
+    Info,
+    Warn,
+    Error,
+}
+
+impl SecuritySeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+
+    /// OTLP-style severity number (9/13/17) for log-style consumers.
+    pub fn otlp_number(self) -> u8 {
+        match self {
+            Self::Info => 9,
+            Self::Warn => 13,
+            Self::Error => 17,
+        }
+    }
+}
+
+/// Classifies a gateway decision into a notification class (`INV-32`).
+pub fn classify_security_event(decision: &str, status: u16) -> SecurityEventClass {
+    match decision {
+        "ALLOWED" => {
+            if status >= 500 {
+                SecurityEventClass::UpstreamError
+            } else {
+                SecurityEventClass::Allowed
+            }
+        }
+        "BLOCKED" => match status {
+            401 => SecurityEventClass::AuthFailure,
+            403 => SecurityEventClass::PolicyDenied,
+            413 => SecurityEventClass::PayloadLimit,
+            _ => SecurityEventClass::Blocked,
+        },
+        "RATE_LIMITED" => SecurityEventClass::RateLimited,
+        _ => SecurityEventClass::GatewayError,
+    }
+}
+
+/// Derives notification severity from the deterministic risk score (`INV-30`/`INV-32`).
+pub fn security_severity_for_score(risk_score: u8) -> SecuritySeverity {
+    if risk_score >= 80 {
+        SecuritySeverity::Error
+    } else if risk_score >= 50 {
+        SecuritySeverity::Warn
+    } else {
+        SecuritySeverity::Info
+    }
 }
 
 /// Deterministic, explainable risk score for a gateway decision (`INV-30`,
@@ -137,6 +234,8 @@ pub struct Telemetry {
     signed_requests_total: AtomicU64,
     telemetry_export_dropped_total: AtomicU64,
     telemetry_export_failures_total: AtomicU64,
+    telemetry_webhook_dropped_total: AtomicU64,
+    telemetry_webhook_failures_total: AtomicU64,
     export_tx: ArcSwapOption<mpsc::Sender<ExportEvent>>,
     latency_le_100us: AtomicU64,
     latency_le_500us: AtomicU64,
@@ -173,6 +272,8 @@ pub struct TelemetrySnapshot {
     pub signed_requests_total: u64,
     pub telemetry_export_dropped_total: u64,
     pub telemetry_export_failures_total: u64,
+    pub telemetry_webhook_dropped_total: u64,
+    pub telemetry_webhook_failures_total: u64,
 }
 
 impl Default for Telemetry {
@@ -209,6 +310,8 @@ impl Telemetry {
             signed_requests_total: AtomicU64::new(0),
             telemetry_export_dropped_total: AtomicU64::new(0),
             telemetry_export_failures_total: AtomicU64::new(0),
+            telemetry_webhook_dropped_total: AtomicU64::new(0),
+            telemetry_webhook_failures_total: AtomicU64::new(0),
             export_tx: ArcSwapOption::empty(),
             latency_le_100us: AtomicU64::new(0),
             latency_le_500us: AtomicU64::new(0),
@@ -301,6 +404,18 @@ impl Telemetry {
     /// Called by the exporter task when a batch POST fails.
     pub fn record_export_failure(&self) {
         self.telemetry_export_failures_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Called when a webhook event is dropped because the pending buffer is full (`INV-32`).
+    pub fn record_webhook_drop(&self) {
+        self.telemetry_webhook_dropped_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Called by the exporter task when a webhook POST fails (`INV-32`).
+    pub fn record_webhook_failure(&self) {
+        self.telemetry_webhook_failures_total
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -469,6 +584,12 @@ impl Telemetry {
             telemetry_export_failures_total: self
                 .telemetry_export_failures_total
                 .load(Ordering::Relaxed),
+            telemetry_webhook_dropped_total: self
+                .telemetry_webhook_dropped_total
+                .load(Ordering::Relaxed),
+            telemetry_webhook_failures_total: self
+                .telemetry_webhook_failures_total
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -476,7 +597,7 @@ impl Telemetry {
         let s = self.snapshot();
         let audit_valid = self.verify_audit_chain();
         format!(
-            "{{\"allowed_total\":{},\"blocked_total\":{},\"rate_limited_total\":{},\"upstream_errors_total\":{},\"reloads_total\":{},\"reload_failures_total\":{},\"config_generation\":{},\"shadow_requests_total\":{},\"shadow_mismatches_total\":{},\"secret_reflections_blocked_total\":{},\"secret_rotations_total\":{},\"dlp_blocked_total\":{},\"bulkhead_rejected_total\":{},\"jsonrpc_blocked_total\":{},\"retries_total\":{},\"in_flight_requests\":{},\"signed_requests_total\":{},\"telemetry_export_dropped_total\":{},\"telemetry_export_failures_total\":{},\"audit_chain_valid\":{}}}",
+            "{{\"allowed_total\":{},\"blocked_total\":{},\"rate_limited_total\":{},\"upstream_errors_total\":{},\"reloads_total\":{},\"reload_failures_total\":{},\"config_generation\":{},\"shadow_requests_total\":{},\"shadow_mismatches_total\":{},\"secret_reflections_blocked_total\":{},\"secret_rotations_total\":{},\"dlp_blocked_total\":{},\"bulkhead_rejected_total\":{},\"jsonrpc_blocked_total\":{},\"retries_total\":{},\"in_flight_requests\":{},\"signed_requests_total\":{},\"telemetry_export_dropped_total\":{},\"telemetry_export_failures_total\":{},\"telemetry_webhook_dropped_total\":{},\"telemetry_webhook_failures_total\":{},\"audit_chain_valid\":{}}}",
             s.allowed_total,
             s.blocked_total,
             s.rate_limited_total,
@@ -496,6 +617,8 @@ impl Telemetry {
             s.signed_requests_total,
             s.telemetry_export_dropped_total,
             s.telemetry_export_failures_total,
+            s.telemetry_webhook_dropped_total,
+            s.telemetry_webhook_failures_total,
             audit_valid
         )
     }
@@ -569,6 +692,12 @@ impl Telemetry {
              # HELP edgegate_telemetry_export_failures_total Total failed OTLP export batch POSTs.\n\
              # TYPE edgegate_telemetry_export_failures_total counter\n\
              edgegate_telemetry_export_failures_total {}\n\
+             # HELP edgegate_telemetry_webhook_dropped_total Total webhook security events dropped because the webhook queue was full.\n\
+             # TYPE edgegate_telemetry_webhook_dropped_total counter\n\
+             edgegate_telemetry_webhook_dropped_total {}\n\
+             # HELP edgegate_telemetry_webhook_failures_total Total failed webhook batch POSTs.\n\
+             # TYPE edgegate_telemetry_webhook_failures_total counter\n\
+             edgegate_telemetry_webhook_failures_total {}\n\
              # HELP edgegate_request_duration_microseconds Request latency histogram in microseconds.\n\
              # TYPE edgegate_request_duration_microseconds histogram\n\
              edgegate_request_duration_microseconds_bucket{{le=\"100\"}} {}\n\
@@ -599,6 +728,8 @@ impl Telemetry {
             s.signed_requests_total,
             s.telemetry_export_dropped_total,
             s.telemetry_export_failures_total,
+            s.telemetry_webhook_dropped_total,
+            s.telemetry_webhook_failures_total,
             b100,
             b500,
             b1000,
@@ -827,6 +958,8 @@ impl Telemetry {
                 latency_us,
                 entry_hash,
                 config_generation: self.config_generation.load(Ordering::Acquire),
+                event_class: classify_security_event(decision, status),
+                severity: security_severity_for_score(risk_score),
             }
         };
         self.enqueue_export(export_event);

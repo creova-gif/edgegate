@@ -36,6 +36,8 @@ pub struct RawConfig {
 pub struct TelemetryConfig {
     #[serde(default)]
     pub otlp: Option<OtlpExportConfig>,
+    #[serde(default)]
+    pub webhook: Option<WebhookExportConfig>,
 }
 
 /// OTLP/HTTP JSON security telemetry export configuration (`INV-29`, `Milestone 12`).
@@ -53,6 +55,28 @@ pub struct OtlpExportConfig {
     pub event_queue_capacity: usize,
     #[serde(default = "default_otlp_flush_interval_ms")]
     pub flush_interval_ms: u64,
+}
+
+/// Security-event webhook egress configuration (`INV-32`, `Milestone 15`).
+/// Delivers qualifying detection events (severity >= `min_severity`) as JSON
+/// POSTs to an operator URL — SIEM/webhook bridging beyond OTLP.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WebhookExportConfig {
+    /// Full webhook URL such as `https://siem.example.com/edgegate`.
+    pub endpoint: String,
+    /// Optional literal HTTP headers attached to every webhook POST.
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Optional name of an environment variable holding an HMAC-SHA256
+    /// signing secret. When set, every webhook POST carries
+    /// `X-EdgeGate-Signature: sha256=<hex>` and `X-EdgeGate-Timestamp`.
+    /// The secret value is read once at config compile and never exposed to
+    /// workloads or logs.
+    #[serde(default)]
+    pub secret_env: Option<String>,
+    /// Minimum severity delivered: `"info"`, `"warn"` (default), or `"error"`.
+    #[serde(default)]
+    pub min_severity: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -462,6 +486,21 @@ pub struct CompiledConfig {
     pub policies: Vec<CompiledPolicyRule>,
     pub secrets: HashMap<(String, String), CompiledSecret>,
     pub otlp: Option<CompiledOtlpExport>,
+    pub webhook: Option<CompiledWebhook>,
+}
+
+/// Validated webhook egress target (`INV-32`).
+#[derive(Debug, Clone)]
+pub struct CompiledWebhook {
+    pub use_tls: bool,
+    /// Endpoint authority (`host[:port]`) for TCP connect and the `Host` header.
+    pub authority: String,
+    /// URL path to POST to (defaults to `/`).
+    pub path: String,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    /// Resolved HMAC signing secret, if `secret_env` was configured.
+    pub secret: Option<String>,
+    pub min_severity: crate::telemetry::SecuritySeverity,
 }
 
 /// Validated OTLP/HTTP JSON export target (`INV-29`).
@@ -1573,6 +1612,7 @@ impl CompiledConfig {
         }
 
         let otlp = compile_otlp_export(raw.telemetry.otlp.as_ref())?;
+        let webhook = compile_webhook_export(raw.telemetry.webhook.as_ref())?;
 
         Ok(Self {
             listen_addr,
@@ -1591,6 +1631,7 @@ impl CompiledConfig {
             policies,
             secrets,
             otlp,
+            webhook,
         })
     }
 }
@@ -1670,6 +1711,101 @@ fn compile_otlp_export(
         batch_size: cfg.batch_size,
         event_queue_capacity: cfg.event_queue_capacity,
         flush_interval: Duration::from_millis(cfg.flush_interval_ms),
+    }))
+}
+
+/// Validates `[telemetry.webhook]` configuration (`INV-32`). The endpoint is
+/// operator-supplied infrastructure configuration (same trust level as
+/// `[telemetry.otlp]`) and is exempt from the workload SSRF blocklist.
+fn compile_webhook_export(
+    cfg: Option<&WebhookExportConfig>,
+) -> Result<Option<CompiledWebhook>, EdgeGateError> {
+    let Some(cfg) = cfg else {
+        return Ok(None);
+    };
+
+    let endpoint = cfg.endpoint.trim();
+    let (use_tls, rest) = if let Some(r) = endpoint.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = endpoint.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(EdgeGateError::Config(
+            "telemetry.webhook.endpoint must start with http:// or https://".to_string(),
+        ));
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, "/".to_string()),
+    };
+    if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+        return Err(EdgeGateError::Config(
+            "telemetry.webhook.endpoint has an empty or invalid authority".to_string(),
+        ));
+    }
+
+    let mut headers = Vec::with_capacity(cfg.headers.len());
+    for (name, value) in &cfg.headers {
+        let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+            EdgeGateError::Config(format!(
+                "telemetry.webhook.headers has invalid name '{name}'"
+            ))
+        })?;
+        let header_value = HeaderValue::from_str(value).map_err(|_| {
+            EdgeGateError::Config(format!(
+                "telemetry.webhook.headers has invalid value for '{name}'"
+            ))
+        })?;
+        headers.push((header_name, header_value));
+    }
+
+    let secret = match cfg.secret_env.as_deref().map(str::trim) {
+        Some("") => {
+            return Err(EdgeGateError::Config(
+                "telemetry.webhook.secret_env must be a non-empty variable name".to_string(),
+            ));
+        }
+        Some(var) => {
+            let value = std::env::var(var).map_err(|_| {
+                EdgeGateError::Config(format!(
+                    "telemetry.webhook.secret_env '{var}' is not set in the environment"
+                ))
+            })?;
+            if value.trim().is_empty() {
+                return Err(EdgeGateError::Config(format!(
+                    "telemetry.webhook.secret_env '{var}' resolved to an empty value"
+                )));
+            }
+            Some(value)
+        }
+        None => None,
+    };
+
+    let min_severity = match cfg
+        .min_severity
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("warn")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "info" => crate::telemetry::SecuritySeverity::Info,
+        "warn" => crate::telemetry::SecuritySeverity::Warn,
+        "error" => crate::telemetry::SecuritySeverity::Error,
+        other => {
+            return Err(EdgeGateError::Config(format!(
+                "telemetry.webhook.min_severity must be info|warn|error, got '{other}'"
+            )))
+        }
+    };
+
+    Ok(Some(CompiledWebhook {
+        use_tls,
+        authority: authority.to_string(),
+        path,
+        headers,
+        secret,
+        min_severity,
     }))
 }
 
