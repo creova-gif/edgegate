@@ -1,0 +1,129 @@
+# EdgeGate Security Responsibilities — Audit (v1.1.1 baseline)
+
+Status: audit of shipped behavior as of `v1.1.1` + brand docs (`ed16943`).
+Scope: what EdgeGate **is** responsible for enforcing, what it explicitly is
+**not**, and where the "security intelligence / trust moat" program can
+legitimately expand without overclaiming.
+
+This document complements `docs/THREAT_MODEL.md` (milestone-scoped threat
+analysis) and `SECURITY.md` (INV-01–INV-27 invariant registry). It exists to
+pin the trust boundary **before** any new security-intelligence surface is
+built, per program directive.
+
+---
+
+## 1. What EdgeGate is
+
+A single-binary, zero-secret Layer 7 reverse proxy and AI-workload gateway
+(Rust, `tokio`, `hyper`, `rustls`). Untrusted workloads (AI agents, sandboxes,
+Boxlet microVMs) call explicitly authorized HTTP/1.1, HTTP/2, and HTTPS
+upstreams **without holding upstream credentials or unrestricted egress**.
+
+## 2. Exact security responsibilities (enforced today)
+
+Organized by boundary. Every item is backed by an INV-* invariant, code, and
+tests (`tests/adversarial_security.rs`, `tests/milestone*.rs`).
+
+### 2.1 Inbound request integrity
+- **Path validation before policy** (INV-01): rejects dot-segments, encoded
+  traversal, backslashes, `%00`, control chars, `//`, non-`/` prefixes → `400`.
+- **Workload authentication** (INV-02/03): SHA-256 pre-hashed bearer tokens
+  with constant-time compare + dual-token rollover; zero-token transport-bound
+  identity on per-sandbox Unix sockets; optional inbound mTLS client-cert
+  verification (INV-24).
+- **Default-deny authorization** (INV-04/05/15/17/22): `(org_id, workload_id,
+  roles, route, method, path_prefix, required_headers, forbidden_query_params,
+  allowed_jsonrpc_methods)` matching; segment-boundary-safe prefixes.
+- **Payload & concurrency bounds** (INV-10/20): `max_request_body_bytes`,
+  `max_response_body_bytes` (trailer-preserving), per-rule token buckets,
+  per-workload bulkhead semaphores held for stream lifetime.
+
+### 2.2 Outbound credential & egress control
+- **Secret injection at the choke point** (INV-03/05): org-scoped secrets
+  injected only after policy allow; `SecretValue` zeroizes on drop; redacted
+  `Debug`/`Display`.
+- **Header smuggling prevention** (INV-06): strips workload token,
+  `Proxy-Authorization`, RFC 9110 hop-by-hop + `Connection`-listed headers,
+  caller-forged signature/`x-amz-*`/`Authorization` headers; rewrites `Host`.
+- **SSRF / DNS-rebinding defense** (INV-07): resolve-validate-connect with
+  private/loopback/link-local/metadata/CGNAT/ULA/IPv4-mapped-IPv6 blocklist;
+  `allow_private_ip` escape hatch for fixtures.
+- **Redirect & reflection safety** (INV-08/12): never follows `3xx`; optional
+  response credential-reflection guard → `502`.
+- **Egress DLP** (INV-19): per-rule `blocked_body_substrings` on bounded
+  request payloads → `403`.
+- **Request integrity signing** (INV-23/25): HMAC-SHA256 request signing and
+  AWS SigV4 for S3/Bedrock/DynamoDB/R2/MinIO, backed by TTL-enforced secrets.
+
+### 2.3 Availability & isolation
+- **Circuit breakers** (INV-10): 3-state `Closed→Open→HalfOpen`, single probe.
+- **Idempotent-only retries** (INV-13): retries safe methods only.
+- **Stream isolation** (INV-09): `PooledBody` returns connections to the pool
+  only after clean EOF; dirty sockets dropped — no cross-tenant reuse.
+- **Outbound mTLS** (INV-18): pool-scoped client certs, key material never
+  exposed to workloads.
+- **CORS governance** (INV-27): strict origin allowlists, preflight
+  short-circuit, no wildcard+credentials.
+
+### 2.4 Auditability & evidence
+- **Hash-chained audit ledger** (INV-16): SHA-256 `prev_hash→entry_hash` over
+  every gateway decision; `audit_chain_valid` metric; admin-gated verify.
+- **Secret-free telemetry** (INV-11): structured JSON logs, Prometheus
+  exposition, sanitized `/_edgegate/replay` flight recorder — never headers,
+  bodies, or credentials.
+- **Admin control plane** (INV-16/26): constant-time admin token (fail-closed
+  when unset), hot reload, secret rotation, audit verify, WCAG 2.1 AA console
+  with strict CSP.
+- **Supply chain (partial)**: `cargo audit` in CI; multi-arch release builds.
+
+## 3. What EdgeGate is explicitly NOT responsible for
+
+- **Kernel/container/VM escape** — runtime/hypervisor boundary.
+- **Direct egress bypass** — enforced by network topology (`internal: true`
+  nets, UDS mounts), not by EdgeGate itself.
+- **Obfuscated credential reflection** — byte-pattern guard cannot catch
+  encoded/encrypted echoes (documented residual risk).
+- **Upstream API quota consumption** — authorized workloads still consume
+  upstream quota within their rate limits.
+- **Identity proof beyond configured credentials** — EdgeGate authenticates
+  *tokens/certificates it is configured with*; it does not verify workload
+  provenance (no SPIFFE, no OIDC, no attestation).
+- **Content-level threat detection** — DLP is substring matching on bounded
+  bodies; there is no malware scanning, no semantic analysis, no threat-intel
+  feed correlation.
+
+## 4. Gap analysis vs. the trust-moat program
+
+| Program goal | Current state | Honest gap |
+|---|---|---|
+| Policy-as-code enforcement | TOML config, hot reload, default-deny, 27 invariants | No expressive policy language (CEL/Rego), no policy test/dry-run/"explain", no versioned policy bundles or signed policy provenance, no policy diff on reload |
+| Identity-aware access | Static tokens + rollover, UDS binding, inbound mTLS, RBAC roles | No federated identity (OIDC/JWT/SPIFFE), no short-lived workload credentials, no posture/device signals, identity is config-static |
+| Dependency intelligence | `cargo audit` in CI only | Nothing at runtime: no upstream dependency/reputation scoring, no egress destination risk, no response-header version detection, no SBOM/signing story beyond release artifacts |
+| Authorized threat telemetry | Hash-chained audit, replay buffer, Prometheus, JSON logs | No OTLP/OpenTelemetry export, no syslog/webhook/SIEM egress, no detection-event taxonomy, no alerting rules, audit chain is local-only |
+| Risk prioritization | None | No risk scoring of decisions, workloads, routes, or destinations; deny reasons are strings, not scored events |
+| Secure integration patterns | CLI (`status`/`replay`/`audit`), admin API, console, Docker demo | No plugin/extension model, no published policy schema/OpenAPI, no IaC provider (Terraform), no GA SDK |
+| Evidence-backed reporting | Invariant registry, adversarial tests, audit-chain verification, benchmark claims in docs | No control-mapping (NIST/SOC 2/ISO), no automated evidence collection, no published eval results, no org security history export |
+| Security evaluation framework | `adversarial_security.rs`, milestone tests, docker-compose demo | No benchmark harness (no `benches/`), no labeled datasets, no FP-rate/detection-accuracy measurement, no eval CI gate |
+| Verified policy library / plugins / deployment profiles / org history | None | Entirely new surface: policy packs, verified bundles, org audit export |
+| Benchmarks (FP rate, detection accuracy, enforcement latency, remediation time, overhead) | Latency claims exist in docs; no reproducible harness | Need deterministic bench suite + published methodology before any claim |
+
+## 5. Proposed sequencing principle
+
+The moat is built on **detection quality + trustworthy operations + policy
+intelligence + ecosystem adoption** — in that dependency order:
+
+1. **Trustworthy operations first**: telemetry export (OTLP), policy explain/
+   dry-run, risk-scored audit events. Everything else depends on being able to
+   *see and explain* decisions.
+2. **Policy intelligence**: expressive-but-bounded policy language, versioned
+   policy bundles, org security history (audit export).
+3. **Identity depth**: federated workload identity (OIDC/SPIFFE) — largest
+   design surface, needs its own ADR(s).
+4. **Evaluation framework**: deterministic benchmarks + labeled datasets
+   *before* any detection-quality claims.
+5. **Ecosystem**: verified policy packs, deployment profiles, integration
+   plugins — only after 1–4 prove the core.
+
+Non-negotiables carried forward: no security guarantees or certifications that
+have not been independently established; every new enforcement surface gets an
+INV-* entry, adversarial tests, and an ADR.
