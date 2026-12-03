@@ -103,7 +103,7 @@ tests (`tests/adversarial_security.rs`, `tests/milestone*.rs`).
 | Risk prioritization | Deterministic `(decision, status) → (score, reason)` scoring on every audit event and OTLP attribute (`INV-30`) | No per-workload/route/destination risk aggregation, no behavioral baselines, no ML — scores are triage signals, not detections |
 | Secure integration patterns | CLI (`status`/`replay`/`audit`), admin API, console, Docker demo | No plugin/extension model, no published policy schema/OpenAPI, no IaC provider (Terraform), no GA SDK |
 | Evidence-backed reporting | Invariant registry, adversarial tests, audit-chain verification, benchmark claims in docs | No control-mapping (NIST/SOC 2/ISO), no automated evidence collection, no published eval results, no org security history export |
-| Security evaluation framework | `adversarial_security.rs`, milestone tests, docker-compose demo | No benchmark harness (no `benches/`), no labeled datasets, no FP-rate/detection-accuracy measurement, no eval CI gate |
+| Security evaluation framework | `adversarial_security.rs`, milestone tests, docker-compose demo, deterministic security microbench harness (`benches/security_bench.rs`, `docs/security/BENCHMARK_METHODOLOGY.md`) | No labeled datasets, no FP-rate/detection-accuracy measurement, no eval CI gate, no end-to-end throughput/load harness |
 | Verified policy library / plugins / deployment profiles / org history | None | Entirely new surface: policy packs, verified bundles, org audit export |
 | Benchmarks (FP rate, detection accuracy, enforcement latency, remediation time, overhead) | Latency claims exist in docs; no reproducible harness | Need deterministic bench suite + published methodology before any claim |
 

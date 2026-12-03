@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Data-plane cost is a single non-blocking `try_send` into a bounded channel; export is lossy-by-design and never blocks request handling. Observable via `edgegate_telemetry_export_{dropped,failures}_total`.
 - **Deterministic Explainable Risk Scoring (`INV-30`):**
   - Every gateway decision is scored by `score_decision_risk(decision, status)` → `(risk_score 0-100, risk_reason)`; scores are embedded in the hash-chained audit ledger and OTLP export attributes for operator prioritization.
+- **Security Microbenchmark Harness (`benches/security_bench.rs`):**
+  - Zero-dependency `cargo bench` harness measuring per-call cost of INV-01 path validation, INV-02 token auth, INV-04 policy evaluation, INV-28 explain, INV-16 audit-chain append, and INV-30 risk scoring, with p50/p95/p99/p999 reporting.
+  - Methodology and reporting rules in `docs/security/BENCHMARK_METHODOLOGY.md`; baseline recorded on Apple M5 / rustc 1.100.0.
 
 ---
 
