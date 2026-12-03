@@ -27,6 +27,32 @@ pub struct RawConfig {
     pub policies: Vec<PolicyRuleConfig>,
     #[serde(default)]
     pub secrets: Vec<SecretEntryConfig>,
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
+}
+
+/// Optional telemetry egress configuration (`Milestone 12`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TelemetryConfig {
+    #[serde(default)]
+    pub otlp: Option<OtlpExportConfig>,
+}
+
+/// OTLP/HTTP JSON security telemetry export configuration (`INV-29`, `Milestone 12`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct OtlpExportConfig {
+    /// OTLP base endpoint such as `https://collector.internal:4318`.
+    /// EdgeGate POSTs batched log records to `{endpoint}/v1/logs`.
+    pub endpoint: String,
+    /// Optional literal HTTP headers attached to every export batch.
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default = "default_otlp_batch_size")]
+    pub batch_size: usize,
+    #[serde(default = "default_otlp_event_queue_capacity")]
+    pub event_queue_capacity: usize,
+    #[serde(default = "default_otlp_flush_interval_ms")]
+    pub flush_interval_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -401,6 +427,18 @@ fn default_path_prefix() -> String {
     "/".to_string()
 }
 
+fn default_otlp_batch_size() -> usize {
+    100
+}
+
+fn default_otlp_event_queue_capacity() -> usize {
+    1024
+}
+
+fn default_otlp_flush_interval_ms() -> u64 {
+    1_000
+}
+
 fn default_backend_weight() -> u32 {
     1
 }
@@ -423,6 +461,22 @@ pub struct CompiledConfig {
     pub routes: Vec<CompiledRoute>,
     pub policies: Vec<CompiledPolicyRule>,
     pub secrets: HashMap<(String, String), CompiledSecret>,
+    pub otlp: Option<CompiledOtlpExport>,
+}
+
+/// Validated OTLP/HTTP JSON export target (`INV-29`).
+#[derive(Debug, Clone)]
+pub struct CompiledOtlpExport {
+    /// `true` for `https://` endpoints, `false` for `http://`.
+    pub use_tls: bool,
+    /// Endpoint authority (`host[:port]`) used for TCP connect and the `Host` header.
+    pub authority: String,
+    /// Optional path prefix between authority and `/v1/logs` (usually empty).
+    pub path_prefix: String,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub batch_size: usize,
+    pub event_queue_capacity: usize,
+    pub flush_interval: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1430,6 +1484,8 @@ impl CompiledConfig {
             );
         }
 
+        let otlp = compile_otlp_export(raw.telemetry.otlp.as_ref())?;
+
         Ok(Self {
             listen_addr,
             max_request_body_bytes: raw.server.max_request_body_bytes,
@@ -1446,8 +1502,87 @@ impl CompiledConfig {
             routes,
             policies,
             secrets,
+            otlp,
         })
     }
+}
+
+/// Validates `[telemetry.otlp]` configuration (`INV-29`). The endpoint is
+/// operator-supplied infrastructure configuration (same trust level as
+/// `server.admin_token`) and is exempt from the workload SSRF blocklist.
+fn compile_otlp_export(
+    cfg: Option<&OtlpExportConfig>,
+) -> Result<Option<CompiledOtlpExport>, EdgeGateError> {
+    let Some(cfg) = cfg else {
+        return Ok(None);
+    };
+
+    let endpoint = cfg.endpoint.trim();
+    let (use_tls, rest) = if let Some(r) = endpoint.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = endpoint.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(EdgeGateError::Config(
+            "telemetry.otlp.endpoint must start with http:// or https://".to_string(),
+        ));
+    };
+    let (authority, path_prefix) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+        return Err(EdgeGateError::Config(
+            "telemetry.otlp.endpoint has an empty or invalid authority".to_string(),
+        ));
+    }
+    // Validate an optional `:port` suffix (skipped for bracketed IPv6 literals,
+    // which may contain colons inside the brackets).
+    let port_part = if authority.starts_with('[') {
+        authority
+            .rsplit_once("]:")
+            .map(|(_, port)| port)
+            .filter(|_| authority.contains(']'))
+    } else {
+        authority.rsplit_once(':').map(|(_, port)| port)
+    };
+    if let Some(port) = port_part {
+        if !port.chars().all(|c| c.is_ascii_digit()) {
+            return Err(EdgeGateError::Config(format!(
+                "telemetry.otlp.endpoint has invalid port in '{authority}'"
+            )));
+        }
+    }
+
+    let mut headers = Vec::with_capacity(cfg.headers.len());
+    for (name, value) in &cfg.headers {
+        let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+            EdgeGateError::Config(format!("telemetry.otlp.headers has invalid name '{name}'"))
+        })?;
+        let header_value = HeaderValue::from_str(value).map_err(|_| {
+            EdgeGateError::Config(format!(
+                "telemetry.otlp.headers has invalid value for '{name}'"
+            ))
+        })?;
+        headers.push((header_name, header_value));
+    }
+
+    if cfg.batch_size == 0 || cfg.event_queue_capacity == 0 || cfg.flush_interval_ms == 0 {
+        return Err(EdgeGateError::Config(
+            "telemetry.otlp batch_size, event_queue_capacity, and flush_interval_ms must be > 0"
+                .to_string(),
+        ));
+    }
+
+    Ok(Some(CompiledOtlpExport {
+        use_tls,
+        authority: authority.to_string(),
+        path_prefix,
+        headers,
+        batch_size: cfg.batch_size,
+        event_queue_capacity: cfg.event_queue_capacity,
+        flush_interval: Duration::from_millis(cfg.flush_interval_ms),
+    }))
 }
 
 fn compile_server_tls(cfg: &ServerTlsConfig) -> Result<Arc<RustlsServerConfig>, EdgeGateError> {

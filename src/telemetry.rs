@@ -1,11 +1,57 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use arc_swap::ArcSwapOption;
 use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
 use tracing::info;
 
 const GENESIS_AUDIT_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Sanitized security event mirrored to the OTLP exporter (`INV-29`, `Milestone 12`).
+/// Contains only fields already cleared by the `INV-11` sanitization contract —
+/// never headers, bodies, query strings, or secret material.
+#[derive(Debug, Clone)]
+pub struct ExportEvent {
+    pub seq: u64,
+    pub request_id: u64,
+    pub trace_id: String,
+    pub org_id: String,
+    pub workload_id: String,
+    pub route: String,
+    pub decision: String,
+    pub status: u16,
+    pub risk_score: u8,
+    pub risk_reason: String,
+    pub latency_us: u64,
+    pub entry_hash: String,
+    pub config_generation: u64,
+}
+
+/// Deterministic, explainable risk score for a gateway decision (`INV-30`,
+/// `Milestone 12`). Derived solely from `(decision, status)` — no ML, no
+/// per-workload state. This is an operator prioritization signal, not a
+/// detection claim.
+pub fn score_decision_risk(decision: &str, status: u16) -> (u8, &'static str) {
+    match decision {
+        "ALLOWED" => {
+            if status >= 500 {
+                (40, "upstream_error")
+            } else {
+                (5, "allowed")
+            }
+        }
+        "BLOCKED" => match status {
+            401 => (80, "authentication_failure"),
+            403 => (75, "policy_denied"),
+            413 => (65, "payload_limit"),
+            _ => (70, "blocked"),
+        },
+        "RATE_LIMITED" => (50, "rate_limited"),
+        _ => (60, "gateway_error"),
+    }
+}
 
 /// Cryptographic SHA-256 hash-chained audit ledger entry (`Milestone 7`).
 /// Strictly excludes request/response headers, bodies, and secret material.
@@ -19,6 +65,9 @@ pub struct AuditChainEntry {
     pub route: String,
     pub decision: String,
     pub status: u16,
+    pub risk_score: u8,
+    pub risk_reason: String,
+    pub latency_us: u64,
     pub prev_hash: String,
     pub entry_hash: String,
 }
@@ -70,6 +119,9 @@ pub struct Telemetry {
     retries_total: AtomicU64,
     in_flight_requests: AtomicU64,
     signed_requests_total: AtomicU64,
+    telemetry_export_dropped_total: AtomicU64,
+    telemetry_export_failures_total: AtomicU64,
+    export_tx: ArcSwapOption<mpsc::Sender<ExportEvent>>,
     latency_le_100us: AtomicU64,
     latency_le_500us: AtomicU64,
     latency_le_1000us: AtomicU64,
@@ -102,6 +154,8 @@ pub struct TelemetrySnapshot {
     pub retries_total: u64,
     pub in_flight_requests: u64,
     pub signed_requests_total: u64,
+    pub telemetry_export_dropped_total: u64,
+    pub telemetry_export_failures_total: u64,
 }
 
 impl Default for Telemetry {
@@ -136,6 +190,9 @@ impl Telemetry {
             retries_total: AtomicU64::new(0),
             in_flight_requests: AtomicU64::new(0),
             signed_requests_total: AtomicU64::new(0),
+            telemetry_export_dropped_total: AtomicU64::new(0),
+            telemetry_export_failures_total: AtomicU64::new(0),
+            export_tx: ArcSwapOption::empty(),
             latency_le_100us: AtomicU64::new(0),
             latency_le_500us: AtomicU64::new(0),
             latency_le_1000us: AtomicU64::new(0),
@@ -197,6 +254,36 @@ impl Telemetry {
 
     pub fn record_jsonrpc_blocked(&self) {
         self.jsonrpc_blocked_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Attaches the OTLP export channel (`INV-29`). Called once by the proxy
+    /// serve loop; safe to call again to replace the sender.
+    pub fn attach_exporter(&self, tx: mpsc::Sender<ExportEvent>) {
+        self.export_tx.store(Some(Arc::new(tx)));
+    }
+
+    /// Detaches the OTLP export channel on shutdown.
+    pub fn detach_exporter(&self) {
+        self.export_tx.store(None);
+    }
+
+    /// Non-blocking enqueue of a sanitized security event for OTLP export.
+    /// Drops (with counter) when the bounded queue is full — the data plane
+    /// is never blocked by telemetry egress.
+    fn enqueue_export(&self, event: ExportEvent) {
+        let Some(tx) = self.export_tx.load_full() else {
+            return;
+        };
+        if tx.try_send(event).is_err() {
+            self.telemetry_export_dropped_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Called by the exporter task when a batch POST fails.
+    pub fn record_export_failure(&self) {
+        self.telemetry_export_failures_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_reload_success(&self) -> u64 {
@@ -282,6 +369,12 @@ impl Telemetry {
             retries_total: self.retries_total.load(Ordering::Relaxed),
             in_flight_requests: self.in_flight_requests.load(Ordering::Acquire),
             signed_requests_total: self.signed_requests_total.load(Ordering::Relaxed),
+            telemetry_export_dropped_total: self
+                .telemetry_export_dropped_total
+                .load(Ordering::Relaxed),
+            telemetry_export_failures_total: self
+                .telemetry_export_failures_total
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -289,7 +382,7 @@ impl Telemetry {
         let s = self.snapshot();
         let audit_valid = self.verify_audit_chain();
         format!(
-            "{{\"allowed_total\":{},\"blocked_total\":{},\"rate_limited_total\":{},\"upstream_errors_total\":{},\"reloads_total\":{},\"reload_failures_total\":{},\"config_generation\":{},\"shadow_requests_total\":{},\"shadow_mismatches_total\":{},\"secret_reflections_blocked_total\":{},\"secret_rotations_total\":{},\"dlp_blocked_total\":{},\"bulkhead_rejected_total\":{},\"jsonrpc_blocked_total\":{},\"retries_total\":{},\"in_flight_requests\":{},\"signed_requests_total\":{},\"audit_chain_valid\":{}}}",
+            "{{\"allowed_total\":{},\"blocked_total\":{},\"rate_limited_total\":{},\"upstream_errors_total\":{},\"reloads_total\":{},\"reload_failures_total\":{},\"config_generation\":{},\"shadow_requests_total\":{},\"shadow_mismatches_total\":{},\"secret_reflections_blocked_total\":{},\"secret_rotations_total\":{},\"dlp_blocked_total\":{},\"bulkhead_rejected_total\":{},\"jsonrpc_blocked_total\":{},\"retries_total\":{},\"in_flight_requests\":{},\"signed_requests_total\":{},\"telemetry_export_dropped_total\":{},\"telemetry_export_failures_total\":{},\"audit_chain_valid\":{}}}",
             s.allowed_total,
             s.blocked_total,
             s.rate_limited_total,
@@ -307,6 +400,8 @@ impl Telemetry {
             s.retries_total,
             s.in_flight_requests,
             s.signed_requests_total,
+            s.telemetry_export_dropped_total,
+            s.telemetry_export_failures_total,
             audit_valid
         )
     }
@@ -374,6 +469,12 @@ impl Telemetry {
              # HELP edgegate_signed_requests_total Total outbound requests cryptographically signed with HMAC-SHA256.\n\
              # TYPE edgegate_signed_requests_total counter\n\
              edgegate_signed_requests_total {}\n\
+             # HELP edgegate_telemetry_export_dropped_total Total security events dropped because the OTLP export queue was full.\n\
+             # TYPE edgegate_telemetry_export_dropped_total counter\n\
+             edgegate_telemetry_export_dropped_total {}\n\
+             # HELP edgegate_telemetry_export_failures_total Total failed OTLP export batch POSTs.\n\
+             # TYPE edgegate_telemetry_export_failures_total counter\n\
+             edgegate_telemetry_export_failures_total {}\n\
              # HELP edgegate_request_duration_microseconds Request latency histogram in microseconds.\n\
              # TYPE edgegate_request_duration_microseconds histogram\n\
              edgegate_request_duration_microseconds_bucket{{le=\"100\"}} {}\n\
@@ -402,6 +503,8 @@ impl Telemetry {
             s.retries_total,
             s.in_flight_requests,
             s.signed_requests_total,
+            s.telemetry_export_dropped_total,
+            s.telemetry_export_failures_total,
             b100,
             b500,
             b1000,
@@ -452,6 +555,9 @@ impl Telemetry {
                 &entry.route,
                 &entry.decision,
                 entry.status,
+                entry.risk_score,
+                &entry.risk_reason,
+                entry.latency_us,
             );
             if entry.entry_hash != recomputed {
                 return false;
@@ -470,7 +576,7 @@ impl Telemetry {
         let mut items = Vec::with_capacity(entries.len());
         for e in entries {
             items.push(format!(
-                "{{\"seq\":{},\"request_id\":{},\"trace_id\":\"{}\",\"org_id\":\"{}\",\"workload_id\":\"{}\",\"route\":\"{}\",\"decision\":\"{}\",\"status\":{},\"prev_hash\":\"{}\",\"entry_hash\":\"{}\"}}",
+                "{{\"seq\":{},\"request_id\":{},\"trace_id\":\"{}\",\"org_id\":\"{}\",\"workload_id\":\"{}\",\"route\":\"{}\",\"decision\":\"{}\",\"status\":{},\"risk_score\":{},\"risk_reason\":\"{}\",\"latency_us\":{},\"prev_hash\":\"{}\",\"entry_hash\":\"{}\"}}",
                 e.seq,
                 e.request_id,
                 escape_json(&e.trace_id),
@@ -479,6 +585,9 @@ impl Telemetry {
                 escape_json(&e.route),
                 escape_json(&e.decision),
                 e.status,
+                e.risk_score,
+                escape_json(&e.risk_reason),
+                e.latency_us,
                 escape_json(&e.prev_hash),
                 escape_json(&e.entry_hash)
             ));
@@ -567,7 +676,9 @@ impl Telemetry {
         self.latency_sum_us.fetch_add(latency_us, Ordering::Relaxed);
         self.latency_count.fetch_add(1, Ordering::Relaxed);
 
-        {
+        let (risk_score, risk_reason) = score_decision_risk(decision, status);
+
+        let export_event = {
             let mut guard = match self.audit_ledger.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
@@ -584,6 +695,9 @@ impl Telemetry {
                 route,
                 decision,
                 status,
+                risk_score,
+                risk_reason,
+                latency_us,
             );
             guard.seq = seq;
             guard.last_audit_hash = entry_hash.clone();
@@ -599,10 +713,29 @@ impl Telemetry {
                 route: route.to_string(),
                 decision: decision.to_string(),
                 status,
+                risk_score,
+                risk_reason: risk_reason.to_string(),
+                latency_us,
                 prev_hash,
-                entry_hash,
+                entry_hash: entry_hash.clone(),
             });
-        }
+            ExportEvent {
+                seq,
+                request_id,
+                trace_id: trace_id.to_string(),
+                org_id: org_id.to_string(),
+                workload_id: workload_id.to_string(),
+                route: route.to_string(),
+                decision: decision.to_string(),
+                status,
+                risk_score,
+                risk_reason: risk_reason.to_string(),
+                latency_us,
+                entry_hash,
+                config_generation: self.config_generation.load(Ordering::Acquire),
+            }
+        };
+        self.enqueue_export(export_event);
 
         info!(
             target: "edgegate::audit",
@@ -631,9 +764,12 @@ fn compute_audit_entry_hash(
     route: &str,
     decision: &str,
     status: u16,
+    risk_score: u8,
+    risk_reason: &str,
+    latency_us: u64,
 ) -> String {
     let payload = format!(
-        "{prev_hash}|{seq}|{request_id}|{trace_id}|{org_id}|{workload_id}|{route}|{decision}|{status}"
+        "{prev_hash}|{seq}|{request_id}|{trace_id}|{org_id}|{workload_id}|{route}|{decision}|{status}|{risk_score}|{risk_reason}|{latency_us}"
     );
     let mut hasher = Sha256::new();
     hasher.update(payload.as_bytes());
@@ -701,6 +837,9 @@ pub fn verify_audit_json(raw_json: &str) -> Result<usize, String> {
             &entry.route,
             &entry.decision,
             entry.status,
+            entry.risk_score,
+            &entry.risk_reason,
+            entry.latency_us,
         );
         if entry.entry_hash != recomputed {
             return Err(format!(

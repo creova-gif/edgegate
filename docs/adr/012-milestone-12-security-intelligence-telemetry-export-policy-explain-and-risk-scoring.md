@@ -1,5 +1,5 @@
 # ADR-012: Milestone 12 — Security Intelligence I: Secret-Free Telemetry Export, Read-Only Policy Explain & Deterministic Risk Scoring
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-02
 - **Owner:** Justin Mafie
 

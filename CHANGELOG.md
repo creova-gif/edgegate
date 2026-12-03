@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added — Security Intelligence (Milestone 13, ADR-012)
+- **Read-Only Policy Explain / Dry-Run (`INV-28`):**
+  - New admin endpoint `POST /_edgegate/admin/policy/explain` (gated by `X-EdgeGate-Admin-Token`) returns the policy decision, rules evaluated, a bounded per-rule predicate trace (`matched`, `first_failure`, non-consuming `rate_limit_available`), and a deterministic risk score.
+  - `PolicyEngine::explain_request` performs zero token consumption, zero upstream connections, and zero secret resolution — dry-run is provably side-effect free.
+- **OTLP/HTTP JSON Security Telemetry Export (`INV-29`):**
+  - Optional `[telemetry.otlp]` config exports sanitized security events to any OTLP logs collector (`{endpoint}/v1/logs`) with configurable `batch_size`, `event_queue_capacity`, `flush_interval_ms`, and literal headers; TLS supported via webpki roots.
+  - Data-plane cost is a single non-blocking `try_send` into a bounded channel; export is lossy-by-design and never blocks request handling. Observable via `edgegate_telemetry_export_{dropped,failures}_total`.
+- **Deterministic Explainable Risk Scoring (`INV-30`):**
+  - Every gateway decision is scored by `score_decision_risk(decision, status)` → `(risk_score 0-100, risk_reason)`; scores are embedded in the hash-chained audit ledger and OTLP export attributes for operator prioritization.
+
+---
+
 ## [1.1.1] - 2026-11-26
 
 EdgeGate `v1.1.1` delivers enterprise hardening and production reliability updates across release automation, secret rotation parsing, AWS SigV4 cloud signing, connection pool cache invalidation, CORS compliance, and operator CLI administration.

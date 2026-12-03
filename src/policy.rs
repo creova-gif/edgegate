@@ -21,6 +21,35 @@ pub enum PolicyDecision {
     },
 }
 
+/// Per-rule predicate trace returned by `PolicyEngine::explain_request` (`INV-28`, `Milestone 12`).
+/// Read-only: explain never consumes rate-limit tokens or touches upstreams.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RuleTrace {
+    pub rule_index: usize,
+    pub org_id: String,
+    pub workload_id: Option<String>,
+    pub route_id: String,
+    pub path_prefix: String,
+    /// Names of predicates that matched for this rule, in evaluation order.
+    pub matched: Vec<&'static str>,
+    /// First predicate that failed, or `None` when every predicate matched.
+    pub first_failure: Option<String>,
+    /// For the first fully-matching rule only: whether the token bucket had a
+    /// token available *without consuming it*. `None` for non-matching rules
+    /// and rules without a rate limiter.
+    pub rate_limit_available: Option<bool>,
+}
+
+/// Structured result of a policy dry-run (`INV-28`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PolicyExplanation {
+    /// `"allow"`, `"deny"`, or `"rate_limited"`.
+    pub decision: String,
+    pub reason: String,
+    pub rules_evaluated: usize,
+    pub trace: Vec<RuleTrace>,
+}
+
 /// Trait seam for authorization policy evaluation.
 pub trait PolicyEngine: Send + Sync {
     fn evaluate(
@@ -53,6 +82,34 @@ pub trait PolicyEngine: Send + Sync {
         query: Option<&str>,
         headers: &HeaderMap,
     ) -> PolicyDecision;
+
+    /// Read-only dry-run evaluation (`INV-28`). Implementations MUST NOT consume
+    /// rate-limit tokens, open upstream connections, or resolve secrets.
+    /// The default implementation performs a plain `evaluate_request` with an
+    /// empty trace; `DefaultDenyPolicyEngine` overrides it with a full
+    /// per-rule predicate trace.
+    fn explain_request(
+        &self,
+        identity: &WorkloadIdentity,
+        route_id: &str,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+    ) -> PolicyExplanation {
+        let decision = self.evaluate_request(identity, route_id, method, path, query, headers);
+        let (decision_name, reason) = match decision {
+            PolicyDecision::Allow { .. } => ("allow".to_string(), String::new()),
+            PolicyDecision::Deny { reason } => ("deny".to_string(), reason),
+            PolicyDecision::RateLimited { reason } => ("rate_limited".to_string(), reason),
+        };
+        PolicyExplanation {
+            decision: decision_name,
+            reason,
+            rules_evaluated: 0,
+            trace: Vec::new(),
+        }
+    }
 }
 
 /// Token-bucket rate limiter per policy rule (`Milestone 4`).
@@ -89,6 +146,25 @@ impl TokenBucket {
             false
         }
     }
+
+    /// Computes the current token level without decrementing it (`INV-28`
+    /// explain/dry-run must never consume rate-limit budget).
+    fn peek_tokens(&self) -> f64 {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        let elapsed = now.duration_since(guard.1).as_secs_f64();
+        let tokens = (guard.0 + elapsed * self.rate_per_sec).min(self.capacity);
+        guard.0 = tokens;
+        guard.1 = now;
+        tokens
+    }
+
+    fn would_allow(&self) -> bool {
+        self.peek_tokens() >= 1.0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +197,9 @@ impl DefaultDenyPolicyEngine {
         Self { entries }
     }
 }
+
+/// Maximum number of per-rule trace entries returned by `explain_request` (`INV-28`).
+pub const EXPLAIN_TRACE_LIMIT: usize = 64;
 
 impl PolicyEngine for DefaultDenyPolicyEngine {
     fn evaluate_request(
@@ -198,6 +277,132 @@ impl PolicyEngine for DefaultDenyPolicyEngine {
                 "default-deny: org '{}' workload '{}' not authorized for {} {} on route '{}'",
                 identity.org_id, identity.workload_id, method, path, route_id
             ),
+        }
+    }
+
+    fn explain_request(
+        &self,
+        identity: &WorkloadIdentity,
+        route_id: &str,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+    ) -> PolicyExplanation {
+        let mut trace: Vec<RuleTrace> = Vec::new();
+        let mut first_match: Option<usize> = None;
+
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let rule = &entry.rule;
+            let mut matched: Vec<&'static str> = Vec::new();
+            let mut first_failure: Option<String> = None;
+
+            macro_rules! check {
+                ($name:literal, $cond:expr) => {
+                    if $cond {
+                        matched.push($name);
+                    } else if first_failure.is_none() {
+                        first_failure = Some($name.to_string());
+                    }
+                };
+            }
+
+            check!("org_id", rule.org_id == identity.org_id);
+            check!(
+                "workload_id",
+                rule.workload_id
+                    .as_ref()
+                    .is_none_or(|w| w == &identity.workload_id)
+            );
+            check!(
+                "required_roles",
+                rule.required_roles
+                    .iter()
+                    .all(|r| identity.roles.contains(r))
+            );
+            check!("route_id", rule.route_id == route_id);
+            check!("method", rule.methods.contains(method));
+            check!("path_prefix", path_matches_prefix(path, &rule.path_prefix));
+            check!(
+                "required_headers",
+                rule.required_headers.iter().all(|(k, expected_v)| {
+                    headers.get(k.as_str()).and_then(|v| v.to_str().ok())
+                        == Some(expected_v.as_str())
+                })
+            );
+            if let Some(q) = query {
+                if !rule.forbidden_query_params.is_empty() {
+                    let has_forbidden = q
+                        .split('&')
+                        .filter(|pair| !pair.is_empty())
+                        .filter_map(|pair| pair.split('=').next())
+                        .map(|k| k.trim().to_ascii_lowercase())
+                        .any(|k| rule.forbidden_query_params.contains(&k));
+                    check!("forbidden_query_params", !has_forbidden);
+                } else {
+                    matched.push("forbidden_query_params");
+                }
+            } else {
+                matched.push("forbidden_query_params");
+            }
+
+            // Only the first fully-matching rule reports rate-limit state;
+            // scanning continues past the trace cap so a match beyond
+            // EXPLAIN_TRACE_LIMIT is still found.
+            let is_first_match = first_failure.is_none() && first_match.is_none();
+            let rate_limit_available = if is_first_match {
+                first_match = Some(idx);
+                entry.limiter.as_ref().map(|b| b.would_allow())
+            } else {
+                None
+            };
+
+            if trace.len() < EXPLAIN_TRACE_LIMIT {
+                trace.push(RuleTrace {
+                    rule_index: idx,
+                    org_id: rule.org_id.clone(),
+                    workload_id: rule.workload_id.clone(),
+                    route_id: rule.route_id.clone(),
+                    path_prefix: rule.path_prefix.clone(),
+                    matched,
+                    first_failure,
+                    rate_limit_available,
+                });
+            }
+        }
+        let rules_evaluated = self.entries.len();
+
+        match first_match.and_then(|idx| self.entries.get(idx)) {
+            Some(entry) => {
+                let limiter_allows = entry.limiter.as_ref().map(|b| b.would_allow());
+                if limiter_allows == Some(false) {
+                    PolicyExplanation {
+                        decision: "rate_limited".to_string(),
+                        reason: format!(
+                            "rate-limited: org '{}' workload '{}' would exceed token bucket on route '{}'",
+                            identity.org_id, identity.workload_id, route_id
+                        ),
+                        rules_evaluated,
+                        trace,
+                    }
+                } else {
+                    PolicyExplanation {
+                        decision: "allow".to_string(),
+                        reason: String::new(),
+                        rules_evaluated,
+                        trace,
+                    }
+                }
+            }
+            None => PolicyExplanation {
+                decision: "deny".to_string(),
+                reason: format!(
+                    "default-deny: org '{}' workload '{}' not authorized for {} {} on route '{}'",
+                    identity.org_id, identity.workload_id, method, path, route_id
+                ),
+                rules_evaluated,
+                trace,
+            },
         }
     }
 }

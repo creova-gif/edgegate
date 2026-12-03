@@ -31,7 +31,7 @@ use crate::config::{
     sha256_digest, CompiledAwsSigV4, CompiledConfig, CompiledCorsConfig, CompiledWorkload,
 };
 use crate::lb::{LoadBalancer, PoolLoadBalancer};
-use crate::policy::{DefaultDenyPolicyEngine, PolicyDecision, PolicyEngine};
+use crate::policy::{DefaultDenyPolicyEngine, PolicyDecision, PolicyEngine, PolicyExplanation};
 use crate::pool::ConnectionPool;
 use crate::router::{
     resolve_or_generate_traceparent, rewrite_upstream_path_and_query, sanitize_outbound_headers,
@@ -57,6 +57,32 @@ struct RotateSecretRequest {
     value: String,
     #[serde(default)]
     expires_at_epoch_s: Option<u64>,
+}
+
+/// Read-only policy dry-run request body (`INV-28`, `Milestone 12`).
+#[derive(Debug, Deserialize)]
+struct PolicyExplainRequest {
+    org_id: String,
+    #[serde(default)]
+    workload_id: String,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    route_id: Option<String>,
+    method: String,
+    path: String,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+}
+
+#[derive(serde::Serialize)]
+struct PolicyExplainResponse<'a> {
+    #[serde(flatten)]
+    explanation: &'a PolicyExplanation,
+    risk_score: u8,
+    risk_reason: &'static str,
 }
 
 /// RAII handle returned by `EdgeGateProxy::register_boxlet_sandbox`.
@@ -422,6 +448,25 @@ impl EdgeGateProxy {
         })?;
         info!(listen_addr = %local_addr, "edgegate_listening");
 
+        // Milestone 12 (INV-29): OTLP security telemetry export loop. Spawned
+        // unconditionally so hot reloads can enable/disable `[telemetry.otlp]`
+        // without a restart; producers only pay a non-blocking `try_send`.
+        let otlp_queue_capacity = self
+            .runtime
+            .load()
+            .config
+            .otlp
+            .as_ref()
+            .map(|c| c.event_queue_capacity)
+            .unwrap_or(1024);
+        let (export_tx, export_rx) = crate::export::export_channel(otlp_queue_capacity);
+        self.telemetry.attach_exporter(export_tx);
+        let mut export_task = tokio::spawn(crate::export::run_export_loop(
+            export_rx,
+            Arc::clone(&self.runtime),
+            Arc::clone(&self.telemetry),
+        ));
+
         loop {
             tokio::select! {
                 _ = &mut shutdown => {
@@ -478,6 +523,15 @@ impl EdgeGateProxy {
         let drain_deadline = Instant::now() + drain_timeout;
         while self.telemetry.in_flight_count() > 0 && Instant::now() < drain_deadline {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Flush remaining export events, then stop the exporter task.
+        self.telemetry.detach_exporter();
+        if tokio::time::timeout(std::time::Duration::from_millis(500), &mut export_task)
+            .await
+            .is_err()
+        {
+            export_task.abort();
         }
         Ok(())
     }
@@ -609,6 +663,7 @@ impl EdgeGateProxy {
             || path == "/_edgegate/admin/pools"
             || path == "/_edgegate/admin/reload"
             || path == "/_edgegate/admin/secrets/rotate"
+            || path == "/_edgegate/admin/policy/explain"
         {
             if let Err(err) = verify_admin_token(&snap, req.headers()) {
                 return json_error_response(err.status_code(), &err.public_message());
@@ -699,6 +754,135 @@ impl EdgeGateProxy {
                 let body = Bytes::from_static(b"{\"status\":\"rotated\"}");
                 let mut resp =
                     Response::new(Full::new(body).map_err(|never| match never {}).boxed());
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                return resp;
+            }
+            if path == "/_edgegate/admin/policy/explain" && req.method() == Method::POST {
+                let max_body = snap.config.max_request_body_bytes;
+                let Ok(collected) = Limited::new(req.into_body(), max_body).collect().await else {
+                    return json_error_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "admin request body exceeds limit",
+                    );
+                };
+                let body_bytes = collected.to_bytes();
+                let Ok(explain_req) = serde_json::from_slice::<PolicyExplainRequest>(&body_bytes)
+                else {
+                    return json_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid policy explain payload",
+                    );
+                };
+                if explain_req.org_id.trim().is_empty() || explain_req.path.is_empty() {
+                    return json_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "org_id and path must be non-empty",
+                    );
+                }
+                let Ok(method) = Method::from_bytes(explain_req.method.to_uppercase().as_bytes())
+                else {
+                    return json_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid HTTP method in explain request",
+                    );
+                };
+                if validate_request_path(&explain_req.path).is_err() {
+                    return json_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "explain path failed request-path validation",
+                    );
+                }
+                // Resolve route_id from the live router when not supplied.
+                let route_id = match explain_req.route_id {
+                    Some(ref rid) if !rid.trim().is_empty() => rid.trim().to_string(),
+                    _ => match snap.router.match_route(&explain_req.path, None) {
+                        Some(r) => r.id.clone(),
+                        None => {
+                            let explanation = PolicyExplanation {
+                                decision: "deny".to_string(),
+                                reason: format!(
+                                    "default-deny: no route matches '{}'",
+                                    explain_req.path
+                                ),
+                                rules_evaluated: 0,
+                                trace: Vec::new(),
+                            };
+                            let (risk_score, risk_reason) = crate::telemetry::score_decision_risk(
+                                "BLOCKED",
+                                StatusCode::FORBIDDEN.as_u16(),
+                            );
+                            let payload = PolicyExplainResponse {
+                                explanation: &explanation,
+                                risk_score,
+                                risk_reason,
+                            };
+                            let Ok(body) = serde_json::to_string(&payload) else {
+                                return json_error_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "failed to serialize explain response",
+                                );
+                            };
+                            let mut resp = Response::new(
+                                Full::new(Bytes::from(body))
+                                    .map_err(|never| match never {})
+                                    .boxed(),
+                            );
+                            *resp.status_mut() = StatusCode::OK;
+                            resp.headers_mut()
+                                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                            return resp;
+                        }
+                    },
+                };
+
+                let mut header_map = HeaderMap::new();
+                for (k, v) in &explain_req.headers {
+                    if let (Ok(name), Ok(value)) = (
+                        HeaderName::from_bytes(k.to_lowercase().as_bytes()),
+                        HeaderValue::from_str(v),
+                    ) {
+                        header_map.insert(name, value);
+                    }
+                }
+                let identity = WorkloadIdentity {
+                    workload_id: explain_req.workload_id,
+                    org_id: explain_req.org_id,
+                    roles: explain_req.roles.into_iter().collect(),
+                    max_concurrent_requests: None,
+                };
+                let explanation = snap.policy.explain_request(
+                    &identity,
+                    &route_id,
+                    &method,
+                    &explain_req.path,
+                    explain_req.query.as_deref(),
+                    &header_map,
+                );
+                let (synthetic_decision, synthetic_status) = match explanation.decision.as_str() {
+                    "allow" => ("ALLOWED", StatusCode::OK.as_u16()),
+                    "rate_limited" => ("RATE_LIMITED", StatusCode::TOO_MANY_REQUESTS.as_u16()),
+                    _ => ("BLOCKED", StatusCode::FORBIDDEN.as_u16()),
+                };
+                let (risk_score, risk_reason) =
+                    crate::telemetry::score_decision_risk(synthetic_decision, synthetic_status);
+                let payload = PolicyExplainResponse {
+                    explanation: &explanation,
+                    risk_score,
+                    risk_reason,
+                };
+                let Ok(body) = serde_json::to_string(&payload) else {
+                    return json_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "failed to serialize explain response",
+                    );
+                };
+                let mut resp = Response::new(
+                    Full::new(Bytes::from(body))
+                        .map_err(|never| match never {})
+                        .boxed(),
+                );
                 *resp.status_mut() = StatusCode::OK;
                 resp.headers_mut()
                     .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
