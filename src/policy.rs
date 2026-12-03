@@ -133,12 +133,14 @@ impl TokenBucket {
         }
     }
 
-    fn try_acquire(&self) -> bool {
+    /// Attempts to consume one token at `now`. Production evaluation passes
+    /// `Instant::now()`; labeled eval corpora pass a simulated clock
+    /// (`Milestone 22`) to drive deterministic refill sequences.
+    fn try_acquire_at(&self, now: Instant) -> bool {
         let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let now = Instant::now();
         let elapsed = now.duration_since(guard.1).as_secs_f64();
         guard.0 = (guard.0 + elapsed * self.rate_per_sec).min(self.capacity);
         guard.1 = now;
@@ -153,11 +155,14 @@ impl TokenBucket {
     /// Computes the current token level without decrementing it (`INV-28`
     /// explain/dry-run must never consume rate-limit budget).
     fn peek_tokens(&self) -> f64 {
+        self.peek_tokens_at(Instant::now())
+    }
+
+    fn peek_tokens_at(&self, now: Instant) -> f64 {
         let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let now = Instant::now();
         let elapsed = now.duration_since(guard.1).as_secs_f64();
         let tokens = (guard.0 + elapsed * self.rate_per_sec).min(self.capacity);
         guard.0 = tokens;
@@ -198,6 +203,100 @@ impl DefaultDenyPolicyEngine {
             })
             .collect();
         Self { entries }
+    }
+
+    /// Core policy evaluation against an explicit timestamp. Production
+    /// callers go through `PolicyEngine::evaluate_request`, which passes
+    /// `Instant::now()`; the timestamp parameter exists so labeled eval
+    /// corpora can drive deterministic token-bucket refill sequences
+    /// (`Milestone 22`).
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_request_inner(
+        &self,
+        identity: &WorkloadIdentity,
+        route_id: &str,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+        now: Instant,
+    ) -> PolicyDecision {
+        // `INV-35` deny-precedence: any fully-matching `action = "deny"` rule
+        // denies the request regardless of declaration order, so a broad allow
+        // rule cannot shadow a carve-out. Deny rules never consume rate-limit
+        // tokens (they carry no limiter by compile-time validation).
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.rule.action != PolicyAction::Deny {
+                continue;
+            }
+            if rule_predicates_match(
+                &entry.rule,
+                identity,
+                route_id,
+                method,
+                path,
+                query,
+                headers,
+            ) {
+                return PolicyDecision::Deny {
+                    reason: format!(
+                        "explicit-deny: org '{}' workload '{}' denied by policy rule {} for {} {} on route '{}'",
+                        identity.org_id, identity.workload_id, idx, method, path, route_id
+                    ),
+                };
+            }
+        }
+
+        for entry in &self.entries {
+            let rule = &entry.rule;
+            if rule.action == PolicyAction::Deny {
+                continue;
+            }
+            if !rule_predicates_match(rule, identity, route_id, method, path, query, headers) {
+                continue;
+            }
+            if let Some(ref bucket) = entry.limiter {
+                if !bucket.try_acquire_at(now) {
+                    return PolicyDecision::RateLimited {
+                        reason: format!(
+                            "rate-limited: org '{}' workload '{}' exceeded token bucket on route '{}'",
+                            identity.org_id, identity.workload_id, route_id
+                        ),
+                    };
+                }
+            }
+            return PolicyDecision::Allow {
+                max_body_bytes: rule.max_body_bytes,
+                blocked_body_substrings: rule.blocked_body_substrings.clone(),
+                allowed_jsonrpc_methods: rule.allowed_jsonrpc_methods.clone(),
+            };
+        }
+
+        PolicyDecision::Deny {
+            reason: format!(
+                "default-deny: org '{}' workload '{}' not authorized for {} {} on route '{}'",
+                identity.org_id, identity.workload_id, method, path, route_id
+            ),
+        }
+    }
+
+    /// Deterministic-time evaluation for labeled eval corpora
+    /// (`evals/datasets/rate_limiting.jsonl`). `#[doc(hidden)]` — not part of
+    /// the stable API surface; production traffic must use
+    /// `PolicyEngine::evaluate_request`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn evaluate_request_at(
+        &self,
+        identity: &WorkloadIdentity,
+        route_id: &str,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+        now: Instant,
+    ) -> PolicyDecision {
+        self.evaluate_request_inner(identity, route_id, method, path, query, headers, now)
     }
 }
 
@@ -351,63 +450,15 @@ impl PolicyEngine for DefaultDenyPolicyEngine {
         query: Option<&str>,
         headers: &HeaderMap,
     ) -> PolicyDecision {
-        // `INV-35` deny-precedence: any fully-matching `action = "deny"` rule
-        // denies the request regardless of declaration order, so a broad allow
-        // rule cannot shadow a carve-out. Deny rules never consume rate-limit
-        // tokens (they carry no limiter by compile-time validation).
-        for (idx, entry) in self.entries.iter().enumerate() {
-            if entry.rule.action != PolicyAction::Deny {
-                continue;
-            }
-            if rule_predicates_match(
-                &entry.rule,
-                identity,
-                route_id,
-                method,
-                path,
-                query,
-                headers,
-            ) {
-                return PolicyDecision::Deny {
-                    reason: format!(
-                        "explicit-deny: org '{}' workload '{}' denied by policy rule {} for {} {} on route '{}'",
-                        identity.org_id, identity.workload_id, idx, method, path, route_id
-                    ),
-                };
-            }
-        }
-
-        for entry in &self.entries {
-            let rule = &entry.rule;
-            if rule.action == PolicyAction::Deny {
-                continue;
-            }
-            if !rule_predicates_match(rule, identity, route_id, method, path, query, headers) {
-                continue;
-            }
-            if let Some(ref bucket) = entry.limiter {
-                if !bucket.try_acquire() {
-                    return PolicyDecision::RateLimited {
-                        reason: format!(
-                            "rate-limited: org '{}' workload '{}' exceeded token bucket on route '{}'",
-                            identity.org_id, identity.workload_id, route_id
-                        ),
-                    };
-                }
-            }
-            return PolicyDecision::Allow {
-                max_body_bytes: rule.max_body_bytes,
-                blocked_body_substrings: rule.blocked_body_substrings.clone(),
-                allowed_jsonrpc_methods: rule.allowed_jsonrpc_methods.clone(),
-            };
-        }
-
-        PolicyDecision::Deny {
-            reason: format!(
-                "default-deny: org '{}' workload '{}' not authorized for {} {} on route '{}'",
-                identity.org_id, identity.workload_id, method, path, route_id
-            ),
-        }
+        self.evaluate_request_inner(
+            identity,
+            route_id,
+            method,
+            path,
+            query,
+            headers,
+            Instant::now(),
+        )
     }
 
     fn explain_request(

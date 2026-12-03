@@ -34,6 +34,13 @@
       "rows": 38,
       "tn": 23,
       "tp": 15
+    },
+    "rate_limiting": {
+      "fn": 0,
+      "fp": 0,
+      "rows": 29,
+      "tn": 12,
+      "tp": 17
     }
   },
   "description": "Accepted security-eval baseline. Regenerate with EDGEGATE_UPDATE_EVAL_BASELINE=1 cargo test --test milestone21_eval_gating. Any detector or corpus change requires a reviewed baseline bump — see docs/security/EVALUATION.md.",

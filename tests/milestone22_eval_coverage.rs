@@ -15,7 +15,7 @@
 
 mod common;
 
-use common::{eval_event_taxonomy, eval_policy_decisions, report, DatasetEval};
+use common::{eval_event_taxonomy, eval_policy_decisions, eval_rate_limiting, report, DatasetEval};
 
 fn check(eval: DatasetEval) {
     report(eval.name, &eval.confusion, eval.rows);
@@ -51,4 +51,23 @@ fn eval_policy_decision_corpus() {
 #[test]
 fn eval_event_taxonomy_corpus() {
     check(eval_event_taxonomy());
+}
+
+#[test]
+fn eval_rate_limiting_corpus() {
+    // `fn` = over-throttling (availability); `fp` = limiter bypass
+    // (security-critical — gated by baseline). Sequence rows share one
+    // engine under a simulated clock.
+    let eval = eval_rate_limiting();
+    report(eval.name, &eval.confusion, eval.rows);
+    assert_eq!(
+        eval.confusion.fn_, 0,
+        "rate limiter over-throttled {} labeled allow(s)",
+        eval.confusion.fn_
+    );
+    assert_eq!(
+        eval.confusion.total(),
+        eval.rows as u64,
+        "confusion counts must sum to row count"
+    );
 }

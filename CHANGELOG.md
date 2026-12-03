@@ -48,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Eval Coverage Expansion (Milestone 22):**
   - Two new labeled corpora close the biggest unmeasured surfaces: `policy_decisions.jsonl` (38 cases) exercises the real `DefaultDenyPolicyEngine` against a fixture policy set covering org/workload scoping, RBAC, method/path-prefix boundaries, required/forbidden headers, forbidden query params, cross-tenant isolation, and `INV-35` deny carve-outs; `event_taxonomy.jsonl` (25 cases) pins the `INV-30`/`INV-32` `(event_class, severity)` mapping including boundary statuses.
   - `evals/baseline.json` regenerated with all five datasets; the Milestone 21 gate now enforces non-regression on policy decisions and taxonomy classification too. First taxonomy run caught a real labeling subtlety: only `401` reaches `error` severity — `403`/`413`/generic blocked score 65–75 → `warn`.
+- **Rate-Limit Eval Corpus (Milestone 22 cont.):**
+  - `rate_limiting.jsonl` (29 ordered steps) is the first time-dependent corpus: rows share one engine and advance a simulated clock (`advance_ms`) via the new `#[doc(hidden)]` `DefaultDenyPolicyEngine::evaluate_request_at`, making token-bucket refill deterministic. Covers burst drain, fractional refill, capacity cap, per-rule bucket isolation, per-rule (not per-workload) bucket sharing, workload-scoped rules, and deny paths that must not consume tokens. `TokenBucket` now takes an explicit timestamp internally; the hot path still uses `Instant::now()`.
 
 ---
 

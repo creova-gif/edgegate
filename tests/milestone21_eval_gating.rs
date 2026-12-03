@@ -221,6 +221,20 @@ fn corpus_rows_satisfy_schema() {
             vocabs: &[("expect", &["allow", "deny"])],
         },
         Case {
+            file: "rate_limiting.jsonl",
+            str_fields: &[
+                "org_id",
+                "workload_id",
+                "route_id",
+                "method",
+                "path",
+                "expect",
+            ],
+            any_fields: &["roles", "advance_ms"],
+            optional_fields: &[("query", "string"), ("headers", "object")],
+            vocabs: &[("expect", &["allow", "deny", "rate_limited"])],
+        },
+        Case {
             file: "event_taxonomy.jsonl",
             str_fields: &["decision", "expect_class", "expect_severity"],
             any_fields: &["status"],
@@ -259,7 +273,7 @@ fn corpus_rows_satisfy_schema() {
                     .unwrap_or_else(|| panic!("{} row {i}: missing '{field}'", case.file));
                 let ok = match *field {
                     "roles" => v.is_array(),
-                    "status" => v.is_u64(),
+                    "status" | "advance_ms" => v.is_u64(),
                     _ => true,
                 };
                 assert!(ok, "{} row {i}: '{field}' has wrong JSON type", case.file);

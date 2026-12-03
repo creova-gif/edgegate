@@ -14,6 +14,7 @@ reproducible numbers instead of adjectives.
 | `guards::jsonrpc_request_allowed` | JSON-RPC 2.0 / MCP method allowlist (INV-22) | `evals/datasets/jsonrpc_methods.jsonl` (23 cases) | allowlist below |
 | `DefaultDenyPolicyEngine::evaluate_request` | `[[policies]]` authorization incl. `INV-35` deny carve-outs | `evals/datasets/policy_decisions.jsonl` (38 cases) | fixture policy set in `tests/common/mod.rs` |
 | `classify_security_event` + `score_decision_risk` + `security_severity_for_score` | `INV-30`/`INV-32` event taxonomy & severity mapping | `evals/datasets/event_taxonomy.jsonl` (25 cases) | the shipped pure functions, unmodified |
+| `DefaultDenyPolicyEngine::evaluate_request_at` | Per-rule token-bucket rate limiting (`Milestone 4`) | `evals/datasets/rate_limiting.jsonl` (29 ordered steps) | fixture policy set in `tests/common/mod.rs` + simulated clock |
 
 The guard predicates live in `src/guards.rs` and are the *same functions*
 the proxy data path calls — the eval measures production logic, not a copy.
@@ -46,6 +47,11 @@ curve-fit to the code.
   `expect_severity` ∈ `info`/`warn`/`error`. The harness maps exact-match
   `(class, severity)` onto the binary confusion matrix — every row is a
   positive, so any misclassification is a false negative.
+- `rate_limiting`: `allow` / `deny` / `rate_limited`, plus a required
+  `advance_ms` field. Rows are an **ordered sequence** sharing one engine:
+  `advance_ms` advances a simulated clock before each evaluation via
+  `evaluate_request_at`, making token-bucket refill deterministic. `fp` is
+  limiter bypass, `fn` is over-throttling.
 
 ## Metrics
 
@@ -96,6 +102,7 @@ cargo test --test milestone21_eval_gating -- --nocapture
 | dlp_payloads | 25 | 10 | 3 | 12 | 0 | 0.769 | 1.000 | 0.870 | 0.200 |
 | policy_decisions | 38 | 15 | 0 | 23 | 0 | 1.000 | 1.000 | 1.000 | 0.000 |
 | event_taxonomy | 25 | 25 | 0 | 0 | 0 | 1.000 | 1.000 | 1.000 | 0.000 |
+| rate_limiting | 29 | 17 | 0 | 12 | 0 | 1.000 | 1.000 | 1.000 | 0.000 |
 
 ## Findings recorded by this framework
 
@@ -124,14 +131,24 @@ cargo test --test milestone21_eval_gating -- --nocapture
    only `401` reaches score 80 — `403`/`413`/generic blocked score 65–75 →
    `warn`. The corpus now pins the real mapping, including the
    decision-keyed (not status-keyed) `rate_limited` class.
+6. **Rate-limit corpus pins bucket semantics** (Milestone 22). Covers
+   burst drain, fractional refill, capacity cap, per-rule bucket
+   isolation (an unlimited sibling path is unaffected), per-rule (not
+   per-workload) bucket sharing across org-a workloads, workload-scoped
+   rules, and deny/default-deny paths that must not consume tokens.
+   Required a small production change: `TokenBucket`/`evaluate_request`
+   now accept an explicit timestamp (`evaluate_request_at`,
+   `#[doc(hidden)]`) so the corpus drives a simulated clock — the hot
+   path still passes `Instant::now()`.
 
 ## Honest limits
 
 - Corpora are hand-labeled and small (23–44 cases). They measure *these*
   detectors on *these* distributions — they are not a general detection
   accuracy claim.
-- Rate limiting remains unmeasured (token buckets are time-dependent; a
-  corpus would need a simulated clock — tracked as future work).
+- The `rate_limiting` corpus evaluates the token bucket in isolation with
+  a simulated clock; it does not measure wall-clock behavior under real
+  concurrency or the `INV-28` explain path's non-consuming `peek_tokens`.
 - The `policy_decisions` corpus evaluates the engine in isolation with a
   fixed fixture policy set; it does not measure config-compile behavior
   (covered by unit tests) or live-proxy integration.
