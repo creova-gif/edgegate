@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Security Evaluation Framework v0 (Milestone 16):**
   - Labeled JSONL corpora under `evals/datasets/` measure false-positive/false-negative rates for the path validator (`INV-01`), egress DLP guard, and JSON-RPC method allowlist (`INV-22`) via shared pure predicates in `src/guards.rs`.
   - `tests/milestone16_evaluation_framework.rs` computes confusion matrices (precision/recall/F1/FPR), asserts zero false negatives on labeled attacks, and prints metrics; methodology + baseline in `docs/security/EVALUATION.md`. First run caught and fixed a real gap: `=`-only DLP patterns missed JSON-shaped secrets.
+- **Verified Policy Packs (`INV-33`):**
+  - New `[[policy_packs]]` config merges reusable `[[policies]]` bundles from external TOML files, pinned by mandatory SHA-256 and restricted to a strict policies-only schema; any hash mismatch, missing file, duplicate name, or invalid rule fails the whole config closed.
+  - Pack paths resolve relative to the config file's directory; compiled rules carry `source_pack` provenance visible in policy-explain traces, and pack manifests are retained on `CompiledConfig.policy_packs`.
+  - `PolicyRuleConfig` now uses `deny_unknown_fields` everywhere — a typo'd predicate (e.g. `raete_limit_rps`) fails compilation instead of silently weakening a policy.
 
 ---
 

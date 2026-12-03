@@ -38,6 +38,9 @@ pub struct RuleTrace {
     /// token available *without consuming it*. `None` for non-matching rules
     /// and rules without a rate limiter.
     pub rate_limit_available: Option<bool>,
+    /// Provenance (`INV-33`): pack name when the rule came from a verified
+    /// `[[policy_packs]]` bundle, `None` for inline rules.
+    pub source_pack: Option<String>,
 }
 
 /// Structured result of a policy dry-run (`INV-28`).
@@ -367,6 +370,7 @@ impl PolicyEngine for DefaultDenyPolicyEngine {
                     matched,
                     first_failure,
                     rate_limit_available,
+                    source_pack: rule.source_pack.clone(),
                 });
             }
         }
@@ -444,6 +448,7 @@ mod tests {
             max_body_bytes: None,
             rate_limit_rps: None,
             rate_limit_burst: None,
+            source_pack: None,
         }])
     }
 

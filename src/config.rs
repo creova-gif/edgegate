@@ -25,6 +25,9 @@ pub struct RawConfig {
     pub routes: Vec<RouteConfig>,
     #[serde(default)]
     pub policies: Vec<PolicyRuleConfig>,
+    /// Verified, hash-pinned reusable policy bundles (`INV-33`, `Milestone 17`).
+    #[serde(default)]
+    pub policy_packs: Vec<PolicyPackConfig>,
     #[serde(default)]
     pub secrets: Vec<SecretEntryConfig>,
     #[serde(default)]
@@ -357,7 +360,41 @@ pub struct CredentialBindingConfig {
     pub block_secret_reflection: bool,
 }
 
+/// Reference to a verified policy pack (`INV-33`): a TOML file containing
+/// `[[policies]]` rules, pinned by SHA-256. The hash is mandatory — "verified"
+/// means the exact bytes loaded at compile time are known. Paths resolve
+/// relative to the main config file's directory (`from_file`/hot reload) or
+/// the process CWD (`from_toml_str`/`compile`).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyPackConfig {
+    /// Human-readable pack identifier recorded as rule provenance.
+    pub name: String,
+    /// Path to the pack TOML file (relative to config dir or absolute).
+    pub path: String,
+    /// Expected lowercase/uppercase hex SHA-256 of the pack file bytes.
+    pub sha256: String,
+}
+
+/// Strict schema for a policy pack file: only `[[policies]]` entries are
+/// allowed — packs cannot smuggle workloads, pools, secrets, or telemetry.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyPackFile {
+    #[serde(default)]
+    policies: Vec<PolicyRuleConfig>,
+}
+
+/// Verified pack manifest retained on the compiled config for provenance.
+#[derive(Debug, Clone)]
+pub struct CompiledPolicyPack {
+    pub name: String,
+    pub sha256: String,
+    pub rule_count: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyRuleConfig {
     pub org_id: String,
     /// Optional workload_id restriction; if omitted, applies to all workloads in `org_id`.
@@ -487,6 +524,8 @@ pub struct CompiledConfig {
     pub secrets: HashMap<(String, String), CompiledSecret>,
     pub otlp: Option<CompiledOtlpExport>,
     pub webhook: Option<CompiledWebhook>,
+    /// Verified policy-pack manifests (`INV-33`) for provenance/audit.
+    pub policy_packs: Vec<CompiledPolicyPack>,
 }
 
 /// Validated webhook egress target (`INV-32`).
@@ -617,6 +656,12 @@ pub struct CompiledPolicyRule {
     pub max_body_bytes: Option<usize>,
     pub rate_limit_rps: Option<u32>,
     pub rate_limit_burst: Option<u32>,
+    /// Provenance (`INV-33`): `Some(pack_name)` when the rule came from a
+    /// verified `[[policy_packs]]` bundle, `None` for inline `[[policies]]`.
+    /// Deliberately excluded from `fingerprint()` — fingerprints cover
+    /// predicates only, so re-homing an identical rule between packs is not
+    /// a policy change.
+    pub source_pack: Option<String>,
 }
 
 impl CompiledPolicyRule {
@@ -712,16 +757,30 @@ impl CompiledConfig {
         let raw_text = std::fs::read_to_string(path).map_err(|e| {
             EdgeGateError::Config(format!("failed to read config {}: {e}", path.display()))
         })?;
-        Self::from_toml_str(&raw_text)
+        // `[[policy_packs]]` paths resolve relative to the config file's
+        // directory so packs travel with the deployment (`INV-33`).
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        Self::from_toml_str_with_base(&raw_text, base)
     }
 
     pub fn from_toml_str(input: &str) -> Result<Arc<Self>, EdgeGateError> {
+        Self::from_toml_str_with_base(input, Path::new(""))
+    }
+
+    /// Parses TOML and compiles with `base` as the root for relative
+    /// `[[policy_packs]]` paths. `from_toml_str` uses an empty base, which
+    /// resolves pack paths against the process CWD.
+    pub fn from_toml_str_with_base(input: &str, base: &Path) -> Result<Arc<Self>, EdgeGateError> {
         let raw: RawConfig = toml::from_str(input)
             .map_err(|e| EdgeGateError::Config(format!("invalid TOML configuration: {e}")))?;
-        Self::compile(raw).map(Arc::new)
+        Self::compile_with_base(raw, base).map(Arc::new)
     }
 
     pub fn compile(raw: RawConfig) -> Result<Self, EdgeGateError> {
+        Self::compile_with_base(raw, Path::new(""))
+    }
+
+    pub fn compile_with_base(raw: RawConfig, base: &Path) -> Result<Self, EdgeGateError> {
         let listen_addr: SocketAddr = raw.server.listen_addr.parse().map_err(|e| {
             EdgeGateError::Config(format!(
                 "invalid server.listen_addr '{}': {e}",
@@ -1456,8 +1515,28 @@ impl CompiledConfig {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        let mut policies = Vec::with_capacity(raw.policies.len());
-        for pol in raw.policies {
+        // INV-33: verify + load policy packs, then compile inline `[[policies]]`
+        // first followed by pack rules in declaration order. Every rule —
+        // inline or packed — flows through the same validation below.
+        let pack_rules = load_policy_packs(&raw.policy_packs, base)?;
+        let policy_pack_manifests = pack_rules
+            .iter()
+            .map(|pack| CompiledPolicyPack {
+                name: pack.name.clone(),
+                sha256: pack.sha256.clone(),
+                rule_count: pack.rules.len(),
+            })
+            .collect();
+        let mut policy_entries: Vec<(PolicyRuleConfig, Option<String>)> =
+            raw.policies.into_iter().map(|r| (r, None)).collect();
+        for pack in pack_rules {
+            for rule in pack.rules {
+                policy_entries.push((rule, Some(pack.name.clone())));
+            }
+        }
+
+        let mut policies = Vec::with_capacity(policy_entries.len());
+        for (pol, source_pack) in policy_entries {
             if !route_ids.contains(&pol.route_id) {
                 return Err(EdgeGateError::Config(format!(
                     "policy references unknown route_id '{}'",
@@ -1571,6 +1650,7 @@ impl CompiledConfig {
                 max_body_bytes: pol.max_body_bytes,
                 rate_limit_rps: pol.rate_limit_rps,
                 rate_limit_burst: pol.rate_limit_burst,
+                source_pack,
             });
         }
 
@@ -1632,6 +1712,7 @@ impl CompiledConfig {
             secrets,
             otlp,
             webhook,
+            policy_packs: policy_pack_manifests,
         })
     }
 }
@@ -1712,6 +1793,76 @@ fn compile_otlp_export(
         event_queue_capacity: cfg.event_queue_capacity,
         flush_interval: Duration::from_millis(cfg.flush_interval_ms),
     }))
+}
+
+/// A verified policy pack after hash-check + parse (`INV-33`).
+struct LoadedPolicyPack {
+    name: String,
+    sha256: String,
+    rules: Vec<PolicyRuleConfig>,
+}
+
+/// Loads and verifies `[[policy_packs]]` (`INV-33`). Every pack file must
+/// exist, parse as a strict `[[policies]]`-only fragment, and match its
+/// pinned SHA-256 — any failure rejects the whole config (fail-closed).
+/// Pack names must be unique; duplicate names are rejected because they
+/// would make rule provenance ambiguous.
+fn load_policy_packs(
+    packs: &[PolicyPackConfig],
+    base: &Path,
+) -> Result<Vec<LoadedPolicyPack>, EdgeGateError> {
+    let mut seen = HashSet::new();
+    let mut loaded = Vec::with_capacity(packs.len());
+    for pack in packs {
+        let name = pack.name.trim();
+        if name.is_empty() {
+            return Err(EdgeGateError::Config(
+                "policy_packs entry has an empty name".to_string(),
+            ));
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(EdgeGateError::Config(format!(
+                "duplicate policy_packs name '{name}'"
+            )));
+        }
+        let expected = pack.sha256.trim().to_ascii_lowercase();
+        if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(EdgeGateError::Config(format!(
+                "policy_packs '{name}' sha256 must be 64 hex characters"
+            )));
+        }
+        let file_path = if Path::new(&pack.path).is_absolute() {
+            PathBuf::from(&pack.path)
+        } else {
+            base.join(&pack.path)
+        };
+        let bytes = std::fs::read(&file_path).map_err(|e| {
+            EdgeGateError::Config(format!(
+                "failed to read policy_packs '{name}' file '{}': {e}",
+                file_path.display()
+            ))
+        })?;
+        let actual = hex::encode(Sha256::digest(&bytes));
+        if actual != expected {
+            return Err(EdgeGateError::Config(format!(
+                "policy_packs '{name}' sha256 mismatch: expected {expected}, got {actual}"
+            )));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| {
+            EdgeGateError::Config(format!("policy_packs '{name}' file is not valid UTF-8"))
+        })?;
+        let fragment: PolicyPackFile = toml::from_str(&text).map_err(|e| {
+            EdgeGateError::Config(format!(
+                "policy_packs '{name}' is not a valid policies fragment: {e}"
+            ))
+        })?;
+        loaded.push(LoadedPolicyPack {
+            name: name.to_string(),
+            sha256: expected,
+            rules: fragment.policies,
+        });
+    }
+    Ok(loaded)
 }
 
 /// Validates `[telemetry.webhook]` configuration (`INV-32`). The endpoint is
