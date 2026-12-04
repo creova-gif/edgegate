@@ -41,6 +41,31 @@ pub struct TelemetryConfig {
     pub otlp: Option<OtlpExportConfig>,
     #[serde(default)]
     pub webhook: Option<WebhookExportConfig>,
+    /// Alert correlation rules (`INV-37`), declared as
+    /// `[[telemetry.alerts]]` array-of-tables.
+    #[serde(default)]
+    pub alerts: Vec<AlertRuleConfig>,
+}
+
+/// One alert correlation rule (`INV-37`, `Milestone 23`). Fires a synthetic
+/// `alert`-class `ExportEvent` (severity `error`) when at least `threshold`
+/// events of `event_class` are observed within `window_secs`, at most once
+/// per window and no more often than `cooldown_secs`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertRuleConfig {
+    /// Unique rule name surfaced in the alert's `risk_reason`.
+    pub name: String,
+    /// Event class to correlate: any `SecurityEventClass` label except
+    /// `alert` itself (alert-on-alert is rejected at compile time).
+    pub event_class: String,
+    /// Minimum matching events inside the window to fire (>= 1).
+    pub threshold: u64,
+    /// Tumbling window length in seconds (>= 1).
+    pub window_secs: u64,
+    /// Minimum seconds between firings across windows (default 0).
+    #[serde(default)]
+    pub cooldown_secs: Option<u64>,
 }
 
 /// OTLP/HTTP JSON security telemetry export configuration (`INV-29`, `Milestone 12`).
@@ -559,8 +584,20 @@ pub struct CompiledConfig {
     pub secrets: HashMap<(String, String), CompiledSecret>,
     pub otlp: Option<CompiledOtlpExport>,
     pub webhook: Option<CompiledWebhook>,
+    /// Compiled alert correlation rules (`INV-37`).
+    pub alerts: Vec<CompiledAlertRule>,
     /// Verified policy-pack manifests (`INV-33`) for provenance/audit.
     pub policy_packs: Vec<CompiledPolicyPack>,
+}
+
+/// Validated alert correlation rule (`INV-37`).
+#[derive(Debug, Clone)]
+pub struct CompiledAlertRule {
+    pub name: String,
+    pub event_class: crate::telemetry::SecurityEventClass,
+    pub threshold: u64,
+    pub window: Duration,
+    pub cooldown: Duration,
 }
 
 /// Validated webhook egress target (`INV-32`).
@@ -1855,6 +1892,7 @@ impl CompiledConfig {
 
         let otlp = compile_otlp_export(raw.telemetry.otlp.as_ref())?;
         let webhook = compile_webhook_export(raw.telemetry.webhook.as_ref())?;
+        let alerts = compile_alert_rules(&raw.telemetry.alerts)?;
 
         Ok(Self {
             listen_addr,
@@ -1875,9 +1913,62 @@ impl CompiledConfig {
             secrets,
             otlp,
             webhook,
+            alerts,
             policy_packs: policy_pack_manifests,
         })
     }
+}
+
+/// Validates `[[telemetry.alerts]]` rules (`INV-37`). Rules are bounded
+/// (max 64) and every field is checked at compile time — an invalid rule
+/// rejects the entire config, matching the fail-closed convention used for
+/// policies and export sinks.
+fn compile_alert_rules(rules: &[AlertRuleConfig]) -> Result<Vec<CompiledAlertRule>, EdgeGateError> {
+    const MAX_ALERT_RULES: usize = 64;
+    if rules.len() > MAX_ALERT_RULES {
+        return Err(EdgeGateError::Config(format!(
+            "telemetry.alerts supports at most {MAX_ALERT_RULES} rules, got {}",
+            rules.len()
+        )));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(rules.len());
+    let mut compiled = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let name = rule.name.trim();
+        if name.is_empty() || name.len() > 128 || !seen.insert(name.to_string()) {
+            return Err(EdgeGateError::Config(format!(
+                "telemetry.alerts rule name '{name}' is empty, too long, or duplicated"
+            )));
+        }
+        let class_label = rule.event_class.trim();
+        let event_class = crate::telemetry::SecurityEventClass::from_label(class_label)
+            .filter(|c| *c != crate::telemetry::SecurityEventClass::Alert)
+            .ok_or_else(|| {
+                EdgeGateError::Config(format!(
+                    "telemetry.alerts rule '{name}' has invalid event_class '{class_label}' \
+                     (expected one of the SecurityEventClass labels except 'alert')"
+                ))
+            })?;
+        if rule.threshold == 0 {
+            return Err(EdgeGateError::Config(format!(
+                "telemetry.alerts rule '{name}' threshold must be >= 1"
+            )));
+        }
+        if rule.window_secs == 0 {
+            return Err(EdgeGateError::Config(format!(
+                "telemetry.alerts rule '{name}' window_secs must be >= 1"
+            )));
+        }
+        let cooldown = rule.cooldown_secs.unwrap_or(0);
+        compiled.push(CompiledAlertRule {
+            name: name.to_string(),
+            event_class,
+            threshold: rule.threshold,
+            window: Duration::from_secs(rule.window_secs),
+            cooldown: Duration::from_secs(cooldown),
+        });
+    }
+    Ok(compiled)
 }
 
 /// Validates `[telemetry.otlp]` configuration (`INV-29`). The endpoint is

@@ -277,10 +277,13 @@ pub struct EdgeGateProxy {
 impl EdgeGateProxy {
     pub fn new(config: Arc<CompiledConfig>) -> Self {
         let replay_cap = config.replay_buffer_size;
+        let alert_rules = config.alerts.clone();
         let snapshot = Arc::new(RuntimeSnapshot::from_config(config));
+        let telemetry = Arc::new(Telemetry::with_replay_capacity(replay_cap));
+        telemetry.set_alert_rules(alert_rules);
         Self {
             runtime: Arc::new(ArcSwap::new(snapshot)),
-            telemetry: Arc::new(Telemetry::with_replay_capacity(replay_cap)),
+            telemetry,
             bulkheads: ArcSwap::new(Arc::new(HashMap::new())),
         }
     }
@@ -353,11 +356,15 @@ impl EdgeGateProxy {
         // record organizational security history. A modified rule surfaces as
         // one removal + one addition (rules carry no stable IDs).
         let (added, removed) = diff_policy_rules(&prev.config.policies, &compiled.policies);
+        let alert_rules = compiled.alerts.clone();
         let next = Arc::new(RuntimeSnapshot::from_config_reusing(
             compiled,
             Some(&prev.pool),
         ));
         self.runtime.store(next);
+        // INV-37: alert rules hot-reload with the config snapshot; correlation
+        // windows reset on every successful reload.
+        self.telemetry.set_alert_rules(alert_rules);
         let gen = self.telemetry.record_reload_success();
         if !added.is_empty() || !removed.is_empty() {
             self.telemetry

@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Alert Correlation Rules (Milestone 23, INV-37)
+- **`[[telemetry.alerts]]` correlation rules:** threshold-over-window alerting over the INV-32 event taxonomy. A rule fires one synthetic `alert`-class `ExportEvent` (severity `error`) per tumbling window when `threshold` matching `event_class` events arrive within `window_secs`, suppressed by `cooldown_secs`. Alerts ride the existing export channel to OTLP and webhook sinks — no new egress surface.
+- **Compile-time validation:** max 64 rules, unique names, `threshold`/`window_secs` >= 1, `deny_unknown_fields`, and `event_class = "alert"` rejected (no alert-on-alert recursion). Rules hot-reload with the config snapshot; correlation windows reset on reload and restart (state is in-memory only).
+- **Observability:** `edgegate_alerts_fired_total` counter in telemetry JSON and Prometheus output.
+
 ### Added — Security Intelligence (Milestone 13, ADR-012)
 - **Read-Only Policy Explain / Dry-Run (`INV-28`):**
   - New admin endpoint `POST /_edgegate/admin/policy/explain` (gated by `X-EdgeGate-Admin-Token`) returns the policy decision, rules evaluated, a bounded per-rule predicate trace (`matched`, `first_failure`, non-consuming `rate_limit_available`), and a deterministic risk score.

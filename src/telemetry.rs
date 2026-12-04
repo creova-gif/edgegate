@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tracing::info;
@@ -49,9 +49,29 @@ pub enum SecurityEventClass {
     UpstreamError,
     GatewayError,
     Blocked,
+    /// Synthesized alert event (`INV-37`): emitted by the alerting engine
+    /// when a correlation rule fires — never produced by
+    /// `classify_security_event`.
+    Alert,
 }
 
 impl SecurityEventClass {
+    /// Parses a config-facing class label (`INV-37` alert rules).
+    pub fn from_label(label: &str) -> Option<Self> {
+        Some(match label {
+            "allowed" => Self::Allowed,
+            "auth_failure" => Self::AuthFailure,
+            "policy_denied" => Self::PolicyDenied,
+            "payload_limit" => Self::PayloadLimit,
+            "rate_limited" => Self::RateLimited,
+            "upstream_error" => Self::UpstreamError,
+            "gateway_error" => Self::GatewayError,
+            "blocked" => Self::Blocked,
+            "alert" => Self::Alert,
+            _ => return None,
+        })
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Allowed => "allowed",
@@ -62,6 +82,7 @@ impl SecurityEventClass {
             Self::UpstreamError => "upstream_error",
             Self::GatewayError => "gateway_error",
             Self::Blocked => "blocked",
+            Self::Alert => "alert",
         }
     }
 }
@@ -236,6 +257,10 @@ pub struct Telemetry {
     telemetry_export_failures_total: AtomicU64,
     telemetry_webhook_dropped_total: AtomicU64,
     telemetry_webhook_failures_total: AtomicU64,
+    alerts_fired_total: AtomicU64,
+    alert_seq: AtomicU64,
+    alert_rules: ArcSwap<Vec<crate::config::CompiledAlertRule>>,
+    alert_state: Mutex<Vec<AlertWindow>>,
     export_tx: ArcSwapOption<mpsc::Sender<ExportEvent>>,
     latency_le_100us: AtomicU64,
     latency_le_500us: AtomicU64,
@@ -274,6 +299,27 @@ pub struct TelemetrySnapshot {
     pub telemetry_export_failures_total: u64,
     pub telemetry_webhook_dropped_total: u64,
     pub telemetry_webhook_failures_total: u64,
+    pub alerts_fired_total: u64,
+}
+
+/// Per-rule tumbling-window correlation state for `INV-37` alerting.
+#[derive(Debug)]
+struct AlertWindow {
+    window_start: Instant,
+    count: u64,
+    fired: bool,
+    last_fired: Option<Instant>,
+}
+
+impl AlertWindow {
+    fn new_at(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            count: 0,
+            fired: false,
+            last_fired: None,
+        }
+    }
 }
 
 impl Default for Telemetry {
@@ -312,6 +358,10 @@ impl Telemetry {
             telemetry_export_failures_total: AtomicU64::new(0),
             telemetry_webhook_dropped_total: AtomicU64::new(0),
             telemetry_webhook_failures_total: AtomicU64::new(0),
+            alerts_fired_total: AtomicU64::new(0),
+            alert_seq: AtomicU64::new(0),
+            alert_rules: ArcSwap::new(Arc::new(Vec::new())),
+            alert_state: Mutex::new(Vec::new()),
             export_tx: ArcSwapOption::empty(),
             latency_le_100us: AtomicU64::new(0),
             latency_le_500us: AtomicU64::new(0),
@@ -398,6 +448,95 @@ impl Telemetry {
         if tx.try_send(event).is_err() {
             self.telemetry_export_dropped_total
                 .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Installs compiled alert rules (`INV-37`) and resets correlation
+    /// windows. Called on startup and every successful config reload.
+    pub fn set_alert_rules(&self, rules: Vec<crate::config::CompiledAlertRule>) {
+        self.alert_rules.store(Arc::new(rules));
+        if let Ok(mut state) = self.alert_state.lock() {
+            state.clear();
+        }
+    }
+
+    /// Feeds one classified request event into the alert correlation engine
+    /// (`INV-37`). Cheap fast-path when no rules are configured. Fired alerts
+    /// are synthesized `ExportEvent`s enqueued through the same non-blocking
+    /// channel as request events — they reach OTLP and webhook sinks with no
+    /// additional egress plumbing.
+    fn check_alerts(&self, event: &ExportEvent) {
+        self.check_alerts_at(event, Instant::now());
+    }
+
+    /// Clock-injectable variant for deterministic tests (`INV-37`).
+    #[doc(hidden)]
+    pub fn check_alerts_at(&self, event: &ExportEvent, now: Instant) {
+        let rules = self.alert_rules.load();
+        if rules.is_empty() {
+            return;
+        }
+        let mut fired: Vec<ExportEvent> = Vec::new();
+        {
+            let mut state = match self.alert_state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if state.len() != rules.len() {
+                state.clear();
+                state.resize_with(rules.len(), || AlertWindow::new_at(now));
+            }
+            for (idx, rule) in rules.iter().enumerate() {
+                if rule.event_class != event.event_class {
+                    continue;
+                }
+                let window = &mut state[idx];
+                if now.duration_since(window.window_start) >= rule.window {
+                    // Tumbling reset: count/fired restart, but last_fired
+                    // survives so cooldown spans window boundaries.
+                    let last_fired = window.last_fired;
+                    *window = AlertWindow::new_at(now);
+                    window.last_fired = last_fired;
+                }
+                window.count = window.count.saturating_add(1);
+                let cooldown_elapsed = window
+                    .last_fired
+                    .map(|t| now.duration_since(t) >= rule.cooldown)
+                    .unwrap_or(true);
+                if window.count >= rule.threshold && !window.fired && cooldown_elapsed {
+                    window.fired = true;
+                    window.last_fired = Some(now);
+                    self.alerts_fired_total.fetch_add(1, Ordering::Relaxed);
+                    let seq = self.alert_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    fired.push(ExportEvent {
+                        seq,
+                        request_id: event.request_id,
+                        trace_id: event.trace_id.clone(),
+                        org_id: event.org_id.clone(),
+                        workload_id: event.workload_id.clone(),
+                        route: event.route.clone(),
+                        decision: "ALERT".to_string(),
+                        status: event.status,
+                        risk_score: 100,
+                        risk_reason: format!(
+                            "alert:{} class={} count={} threshold={} window_secs={}",
+                            rule.name,
+                            rule.event_class.as_str(),
+                            window.count,
+                            rule.threshold,
+                            rule.window.as_secs()
+                        ),
+                        latency_us: 0,
+                        entry_hash: String::new(),
+                        config_generation: self.config_generation.load(Ordering::Acquire),
+                        event_class: SecurityEventClass::Alert,
+                        severity: SecuritySeverity::Error,
+                    });
+                }
+            }
+        }
+        for alert in fired {
+            self.enqueue_export(alert);
         }
     }
 
@@ -590,6 +729,7 @@ impl Telemetry {
             telemetry_webhook_failures_total: self
                 .telemetry_webhook_failures_total
                 .load(Ordering::Relaxed),
+            alerts_fired_total: self.alerts_fired_total.load(Ordering::Relaxed),
         }
     }
 
@@ -597,7 +737,7 @@ impl Telemetry {
         let s = self.snapshot();
         let audit_valid = self.verify_audit_chain();
         format!(
-            "{{\"allowed_total\":{},\"blocked_total\":{},\"rate_limited_total\":{},\"upstream_errors_total\":{},\"reloads_total\":{},\"reload_failures_total\":{},\"config_generation\":{},\"shadow_requests_total\":{},\"shadow_mismatches_total\":{},\"secret_reflections_blocked_total\":{},\"secret_rotations_total\":{},\"dlp_blocked_total\":{},\"bulkhead_rejected_total\":{},\"jsonrpc_blocked_total\":{},\"retries_total\":{},\"in_flight_requests\":{},\"signed_requests_total\":{},\"telemetry_export_dropped_total\":{},\"telemetry_export_failures_total\":{},\"telemetry_webhook_dropped_total\":{},\"telemetry_webhook_failures_total\":{},\"audit_chain_valid\":{}}}",
+            "{{\"allowed_total\":{},\"blocked_total\":{},\"rate_limited_total\":{},\"upstream_errors_total\":{},\"reloads_total\":{},\"reload_failures_total\":{},\"config_generation\":{},\"shadow_requests_total\":{},\"shadow_mismatches_total\":{},\"secret_reflections_blocked_total\":{},\"secret_rotations_total\":{},\"dlp_blocked_total\":{},\"bulkhead_rejected_total\":{},\"jsonrpc_blocked_total\":{},\"retries_total\":{},\"in_flight_requests\":{},\"signed_requests_total\":{},\"telemetry_export_dropped_total\":{},\"telemetry_export_failures_total\":{},\"telemetry_webhook_dropped_total\":{},\"telemetry_webhook_failures_total\":{},\"alerts_fired_total\":{},\"audit_chain_valid\":{}}}",
             s.allowed_total,
             s.blocked_total,
             s.rate_limited_total,
@@ -619,6 +759,7 @@ impl Telemetry {
             s.telemetry_export_failures_total,
             s.telemetry_webhook_dropped_total,
             s.telemetry_webhook_failures_total,
+            s.alerts_fired_total,
             audit_valid
         )
     }
@@ -698,6 +839,9 @@ impl Telemetry {
              # HELP edgegate_telemetry_webhook_failures_total Total failed webhook batch POSTs.\n\
              # TYPE edgegate_telemetry_webhook_failures_total counter\n\
              edgegate_telemetry_webhook_failures_total {}\n\
+             # HELP edgegate_alerts_fired_total Total alert correlation rule firings (`INV-37`).\n\
+             # TYPE edgegate_alerts_fired_total counter\n\
+             edgegate_alerts_fired_total {}\n\
              # HELP edgegate_request_duration_microseconds Request latency histogram in microseconds.\n\
              # TYPE edgegate_request_duration_microseconds histogram\n\
              edgegate_request_duration_microseconds_bucket{{le=\"100\"}} {}\n\
@@ -730,6 +874,7 @@ impl Telemetry {
             s.telemetry_export_failures_total,
             s.telemetry_webhook_dropped_total,
             s.telemetry_webhook_failures_total,
+            s.alerts_fired_total,
             b100,
             b500,
             b1000,
@@ -902,6 +1047,7 @@ impl Telemetry {
         self.latency_count.fetch_add(1, Ordering::Relaxed);
 
         let (risk_score, risk_reason) = score_decision_risk(decision, status);
+        let event_class = classify_security_event(decision, status);
 
         let export_event = {
             let mut guard = match self.audit_ledger.lock() {
@@ -958,10 +1104,11 @@ impl Telemetry {
                 latency_us,
                 entry_hash,
                 config_generation: self.config_generation.load(Ordering::Acquire),
-                event_class: classify_security_event(decision, status),
+                event_class,
                 severity: security_severity_for_score(risk_score),
             }
         };
+        self.check_alerts(&export_event);
         self.enqueue_export(export_event);
 
         info!(
