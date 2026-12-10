@@ -45,3 +45,7 @@ tokio-util = "0.7"
 [[bench]]
 name = "security_bench"
 harness = false
+
+[[bench]]
+name = "proxy_bench"
+harness = false

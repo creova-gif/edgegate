@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — End-to-End Proxy Benchmark Harness (Milestone 24)
+- **`benches/proxy_bench.rs`:** `cargo bench --bench proxy_bench` measures the full data path (TCP accept → auth → policy → upstream forward → response relay → audit append) against a real loopback upstream with configurable connections/requests/warmup (`EDGEGATE_BENCH_*` env knobs). Reports throughput and latency mean/p50/p95/p99/p999; exits nonzero on any transport error or non-200. Loopback-lab baseline recorded in `docs/security/BENCHMARK_METHODOLOGY.md` (~23.9k req/s, p50 ~747 µs, 32 conns, Apple M5).
+
 ### Added — Alert Correlation Rules (Milestone 23, INV-37)
 - **`[[telemetry.alerts]]` correlation rules:** threshold-over-window alerting over the INV-32 event taxonomy. A rule fires one synthetic `alert`-class `ExportEvent` (severity `error`) per tumbling window when `threshold` matching `event_class` events arrive within `window_secs`, suppressed by `cooldown_secs`. Alerts ride the existing export channel to OTLP and webhook sinks — no new egress surface.
 - **Compile-time validation:** max 64 rules, unique names, `threshold`/`window_secs` >= 1, `deny_unknown_fields`, and `event_class = "alert"` rejected (no alert-on-alert recursion). Rules hot-reload with the config snapshot; correlation windows reset on reload and restart (state is in-memory only).

@@ -68,3 +68,37 @@ measured path; the only µs-scale costs are the admin-only explain endpoint
 (never on the data plane) and the audit-ledger append (~1–2 µs, mutex +
 SHA-256). These are control costs only — full-proxy throughput requires a
 separate load test.
+
+## End-to-end proxy harness (`benches/proxy_bench.rs`, Milestone 24)
+
+`cargo bench --bench proxy_bench` runs the *full* data path — TCP accept,
+`X-EdgeGate-Token` auth, policy eval, upstream forward, response relay,
+audit-ledger append — against a real loopback HTTP/1.1 upstream with
+`EDGEGATE_BENCH_CONNECTIONS` concurrent keep-alive clients issuing
+`EDGEGATE_BENCH_REQUESTS` GETs (default 20k/32, warmup 500 untimed).
+Knobs: `EDGEGATE_BENCH_REQUESTS`, `EDGEGATE_BENCH_CONNECTIONS`,
+`EDGEGATE_BENCH_WARMUP`. The run fails nonzero on any transport error or
+non-200 response. This is the only harness allowed to support
+end-to-end throughput/latency claims; per AGENTS.md, numbers below were
+produced by actually running it.
+
+### Recorded baseline (2026-12-10)
+
+Hardware: Apple M5 (arm64, macOS), `rustc 1.100.0`, release (bench) profile,
+`EDGEGATE_BENCH_REQUESTS=20000`, `EDGEGATE_BENCH_CONNECTIONS=32`,
+`EDGEGATE_BENCH_WARMUP=500`, loopback only.
+
+| Metric | Value |
+|---|---|
+| Throughput | ~23,900 req/s |
+| Latency mean | ~1,300 µs |
+| Latency p50 | ~747 µs |
+| Latency p95 | ~3,144 µs |
+| Latency p99 | ~11,012 µs |
+| Errors / non-200 | 0 / 0 |
+
+Reading: full-path loopback latency is dominated by per-request audit
+hashing, telemetry enqueue, and two TCP hops (client→proxy, proxy→upstream)
+— consistent with the microbench control costs summing to only a few µs.
+Loopback numbers say nothing about WAN or saturated-core behavior; treat
+as a regression baseline, not a competitive claim.
